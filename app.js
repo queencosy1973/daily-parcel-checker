@@ -1333,42 +1333,57 @@
 
     try {
       const targetDate = syncedDate;
-      const cloudData = await SyncService.fetchCloudData(targetDate);
+      const nextDateObj = new Date(targetDate);
+      nextDateObj.setDate(nextDateObj.getDate() + 1);
+      const nextDate = formatDate(nextDateObj);
+
+      const [cloudData, nextDayData] = await Promise.all([
+        SyncService.fetchCloudData(targetDate),
+        SyncService.fetchCloudData(nextDate).catch(() => null)
+      ]);
+
+      const mergeCloudScans = (scansList, fallbackDate) => {
+        if (!Array.isArray(scansList) || scansList.length === 0) return;
+        const localScanIds = new Set(state.scans.map((s) => s.id));
+        const localCleanDateMap = new Set(state.scans.map((s) => `${s.scanDate}|${s.cleanTracking}`));
+
+        scansList.forEach((cs) => {
+          const clean = cs.cleanTracking || normalizeTracking(cs.trackingId);
+          const cleanKey = `${cs.scanDate || fallbackDate}|${clean}`;
+          if (!localScanIds.has(cs.id) && !localCleanDateMap.has(cleanKey)) {
+            localScanIds.add(cs.id);
+            localCleanDateMap.add(cleanKey);
+
+            const resolution = resolveScanMatch(cs);
+            if (resolution.order) {
+              cs.matchedOrderId = resolution.order.orderId;
+              cs.matchedSku = resolution.order.sku;
+              cs.matchedQty = resolution.order.qty;
+              cs.matchedCarrier = resolution.order.carrier;
+              cs.matchResult = resolution.result;
+            } else if (!cs.matchResult) {
+              cs.matchResult = resolution.result;
+            }
+
+            state.scans.unshift(cs);
+          }
+        });
+      };
 
       if (cloudData) {
-        // 1. Merge Scans from Cloud
-        if (Array.isArray(cloudData.scans) && cloudData.scans.length > 0) {
-          const localScanIds = new Set(state.scans.map((s) => s.id));
-          const localCleanDateMap = new Set(state.scans.map((s) => `${s.scanDate}|${s.cleanTracking}`));
-
-          cloudData.scans.forEach((cs) => {
-            const clean = cs.cleanTracking || normalizeTracking(cs.trackingId);
-            const cleanKey = `${cs.scanDate || targetDate}|${clean}`;
-            if (!localScanIds.has(cs.id) && !localCleanDateMap.has(cleanKey)) {
-              localScanIds.add(cs.id);
-              localCleanDateMap.add(cleanKey);
-
-              const resolution = resolveScanMatch(cs);
-              if (resolution.order) {
-                cs.matchedOrderId = resolution.order.orderId;
-                cs.matchedSku = resolution.order.sku;
-                cs.matchedQty = resolution.order.qty;
-                cs.matchedCarrier = resolution.order.carrier;
-                cs.matchResult = resolution.result;
-              } else if (!cs.matchResult) {
-                cs.matchResult = resolution.result;
-              }
-
-              state.scans.unshift(cs);
-            }
-          });
-        }
-
-        // 2. Sync Orders from Cloud (Cloud is authoritative when populated, replacing stale/bloated local cache)
+        // 1. Sync Orders from Cloud first (Cloud is authoritative when populated, replacing stale/bloated local cache)
         if (Array.isArray(cloudData.orders) && cloudData.orders.length > 0) {
           state.orders = state.orders.filter((o) => o.shipDate !== targetDate);
           processAndDeduplicateOrders(cloudData.orders, targetDate);
         }
+
+        // 2. Merge Scans from Cloud for targetDate
+        mergeCloudScans(cloudData.scans, targetDate);
+      }
+
+      // 2b. Also merge next day's morning truck-loading scans so orders scanned next morning show as Scanned automatically
+      if (nextDayData && Array.isArray(nextDayData.scans)) {
+        mergeCloudScans(nextDayData.scans, nextDate);
       }
 
       // 3. Push to Cloud only if local has new scans, or if Cloud has NO orders yet for this date
