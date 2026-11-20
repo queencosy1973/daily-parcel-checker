@@ -445,7 +445,7 @@ function reconcileScansWithOrders(scans, orders, targetDate) {
   return matchedCount;
 }
 
-async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true) {
+async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, monthScanMap = null) {
   if (!fs.existsSync(dayFolderPath) || !fs.statSync(dayFolderPath).isDirectory()) return null;
 
   const files = fs.readdirSync(dayFolderPath).filter((f) => /\.(xlsx|xls|csv)$/i.test(f) && !f.startsWith('~$'));
@@ -484,6 +484,26 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true) {
     finalOrders = mergedCloud.orders;
   }
 
+  // Stamp cross-day / same-day scan status on orders without altering shipDate
+  let dispatchedOrdersCount = 0;
+  finalOrders.forEach((o) => {
+    const trk = o.cleanTracking;
+    if (!trk) return;
+    const sameDayScan = existingScans.find((s) => s.cleanTracking === trk);
+    if (sameDayScan) {
+      o.isDispatched = true;
+      o.actualScanDate = sameDayScan.scanDate || targetDate;
+      o.actualScanTime = sameDayScan.scanTime || '';
+      dispatchedOrdersCount++;
+    } else if (monthScanMap && monthScanMap.has(trk)) {
+      const ms = monthScanMap.get(trk);
+      o.isDispatched = true;
+      o.actualScanDate = ms.scanDate || targetDate;
+      o.actualScanTime = ms.scanTime || '';
+      dispatchedOrdersCount++;
+    }
+  });
+
   // Reconcile existing scans with the clean orders
   reconcileScansWithOrders(existingScans, finalOrders, targetDate);
 
@@ -495,6 +515,7 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true) {
     fileSummaries,
     previousCloudOrders: existingOrders.length,
     finalOrdersCount: finalOrders.length,
+    dispatchedOrdersCount,
     scansCount: existingScans.length,
     synced: ok
   };
@@ -514,6 +535,19 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
   console.log(`📂 กำลังซิงค์โฟลเดอร์เดือน: ${monthFolderName} (${yearMonth})`);
   console.log(`=============================================================`);
 
+  // Pre-fetch all scans of this month to cross-match orders scanned on next morning's truck load
+  const monthScanMap = new Map();
+  try {
+    const monthlyBatches = await SyncService.fetchMonthlyCloudData(yearMonth);
+    monthlyBatches.forEach((b) => {
+      (b.scans || []).forEach((s) => {
+        if (s.cleanTracking && !monthScanMap.has(s.cleanTracking)) {
+          monthScanMap.set(s.cleanTracking, { scanDate: s.scanDate || b.date, scanTime: s.scanTime || '' });
+        }
+      });
+    });
+  } catch (e) {}
+
   const entries = fs.readdirSync(monthPath).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   const results = [];
 
@@ -523,10 +557,10 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
 
     const targetDate = `${yearMonth}-${String(dayNum).padStart(2, '0')}`;
     const dayPath = path.join(monthPath, entry);
-    const res = await syncDayFolder(dayPath, targetDate, replaceBloated);
+    const res = await syncDayFolder(dayPath, targetDate, replaceBloated, monthScanMap);
     if (res) {
       results.push(res);
-      console.log(`✅ วันที่ ${res.date} (${res.filesCount} ไฟล์): นำเข้าสำเร็จ ${res.finalOrdersCount} ออเดอร์ (เดิมใน Cloud: ${res.previousCloudOrders} | สแกนแล้ว: ${res.scansCount})`);
+      console.log(`✅ วันที่ ${res.date} (${res.filesCount} ไฟล์): นำเข้าสำเร็จ ${res.finalOrdersCount} ออเดอร์ (จับคู่สแกนแล้ว: ${res.dispatchedOrdersCount}/${res.finalOrdersCount} กล่อง)`);
       res.fileSummaries.forEach((fsItem) => {
         const hiddenNote = fsItem.hiddenSkipped > 0 ? ` [ข้ามแถวที่ซ่อนใน Filter ${fsItem.hiddenSkipped} แถว]` : '';
         console.log(`   └─ 📄 ${fsItem.file}: ${fsItem.orders} รายการ${hiddenNote}`);

@@ -206,9 +206,10 @@ const SyncService = (function () {
       const cleanTrk = o.cleanTracking ? String(o.cleanTracking).trim() : (o.trackingId ? String(o.trackingId).replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g, '').toUpperCase() : '');
       const sku = String(o.sku || '').trim();
       const orderId = String(o.orderId || '').trim();
+      const shipDate = String(o.shipDate || '').trim();
       const key = cleanTrk 
-        ? `TRK:${cleanTrk}|${sku}` 
-        : `ORD:${orderId}|${sku}`;
+        ? `${shipDate}|TRK:${cleanTrk}|${sku}` 
+        : `${shipDate}|ORD:${orderId}|${sku}`;
       if (!seen.has(key)) {
         seen.add(key);
         result.push(o);

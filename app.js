@@ -108,23 +108,27 @@
     state.orders = typeof SyncService.deduplicateOrderArray === 'function' ? SyncService.deduplicateOrderArray(rawLocalOrders) : rawLocalOrders;
     state.scans = SyncService.getLocalScans();
 
-    // Resiliently hydrate from IndexedDB if localStorage was pruned or empty
+    // Resiliently hydrate from IndexedDB ONLY if localStorage was completely empty
     if (typeof SyncService.idbGet === 'function') {
-      SyncService.idbGet('orders').then((idbOrders) => {
-        if (Array.isArray(idbOrders) && idbOrders.length > (state.orders ? state.orders.length : 0)) {
-          state.orders = typeof SyncService.deduplicateOrderArray === 'function' ? SyncService.deduplicateOrderArray(idbOrders) : idbOrders;
-          reconcileScansAndOrders();
-          renderAll();
-        }
-      }).catch(() => {});
+      if (!state.orders || state.orders.length === 0) {
+        SyncService.idbGet('orders').then((idbOrders) => {
+          if ((!state.orders || state.orders.length === 0) && Array.isArray(idbOrders) && idbOrders.length > 0) {
+            state.orders = typeof SyncService.deduplicateOrderArray === 'function' ? SyncService.deduplicateOrderArray(idbOrders) : idbOrders;
+            reconcileScansAndOrders();
+            renderAll();
+          }
+        }).catch(() => {});
+      }
 
-      SyncService.idbGet('scans').then((idbScans) => {
-        if (Array.isArray(idbScans) && idbScans.length > (state.scans ? state.scans.length : 0)) {
-          state.scans = idbScans;
-          reconcileScansAndOrders();
-          renderAll();
-        }
-      }).catch(() => {});
+      if (!state.scans || state.scans.length === 0) {
+        SyncService.idbGet('scans').then((idbScans) => {
+          if ((!state.scans || state.scans.length === 0) && Array.isArray(idbScans) && idbScans.length > 0) {
+            state.scans = idbScans;
+            reconcileScansAndOrders();
+            renderAll();
+          }
+        }).catch(() => {});
+      }
     }
 
     // Auto-repair any bundled/multi-line scans from past paste/batch inputs
@@ -479,7 +483,7 @@
     // Filter Scans for Target Date
     const todayScans = state.scans.filter((s) => s.scanDate === targetDate);
 
-    // Map of clean tracking -> count of scans today
+    // Map of clean tracking -> count of scans today, plus set of all scanned trackings across any day
     const scanTrackingCounts = {};
     todayScans.forEach((s) => {
       const trk = s.cleanTracking;
@@ -488,16 +492,24 @@
       }
     });
 
+    const allScannedTrackings = new Set();
+    state.scans.forEach((s) => {
+      if (s.cleanTracking) allScannedTrackings.add(s.cleanTracking);
+    });
+    todayOrders.forEach((o) => {
+      if (o.isDispatched && o.cleanTracking) allScannedTrackings.add(o.cleanTracking);
+    });
+
     // 4. สแกนทั้งหมด (ครั้ง) - COUNTIFS(K, Date, E, "<>")
     const totalScansCount = todayScans.filter((s) => Boolean(s.cleanTracking)).length;
 
     // 5. สแกนเลขไม่ซ้ำ (พัสดุ) - SUMIFS(J, K, Date)
     const uniqueScansCount = Object.keys(scanTrackingCounts).length;
 
-    // 2. พบสแกนตรงวันแล้ว (พัสดุ) - Outgoing orders with at least 1 scan today
+    // 2. พบสแกนแล้ว (พัสดุ) - Outgoing orders scanned today or dispatched on next morning's truck load
     let scannedOrdersCount = 0;
     Object.keys(orderTrackingCounts).forEach((trk) => {
-      if (scanTrackingCounts[trk] && scanTrackingCounts[trk] > 0) {
+      if ((scanTrackingCounts[trk] && scanTrackingCounts[trk] > 0) || allScannedTrackings.has(trk)) {
         scannedOrdersCount++;
       }
     });
@@ -524,9 +536,9 @@
       }
     });
 
-    // 9. ข้อมูลไม่ครบ / จำนวนผิด (ทุกวัน)
+    // 9. ข้อมูลไม่ครบ / จำนวนผิด (เฉพาะของวันที่เลือก)
     let invalidDataCount = 0;
-    state.orders.forEach((o) => {
+    todayOrders.forEach((o) => {
       const status = getOrderStatus(o);
       if (status === 'ข้อมูลไม่ครบ/รูปแบบผิด' || status === 'ตรวจจำนวนสินค้า') {
         invalidDataCount++;
@@ -583,8 +595,10 @@
       }
     }
 
-    // Count scans for this tracking on this ship date
-    const scanCount = state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking).length;
+    // Count scans for this tracking on this ship date or any loaded scan date (e.g., scanned next morning)
+    const scanCountSameDay = state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking).length;
+    const scanCountAnyDay = state.scans.filter((s) => s.cleanTracking === order.cleanTracking).length;
+    const scanCount = scanCountSameDay > 0 ? scanCountSameDay : (scanCountAnyDay > 0 ? 1 : (order.isDispatched ? 1 : 0));
 
     if (scanCount === 0) {
       return 'ยังไม่สแกน / ตกหล่น';
@@ -607,23 +621,16 @@
     // 1. Try matching by tracking number on targetDate first
     let matchedOrders = clean ? state.orders.filter((o) => o.shipDate === targetDate && o.cleanTracking === clean) : [];
 
-    // 1b. Fallback: Search across ALL orders on any date if not found on targetDate!
+    // 1b. Fallback: Search across ALL orders on any date if not found on targetDate, WITHOUT changing o.shipDate!
     if (matchedOrders.length === 0 && clean) {
       const allMatching = state.orders.filter((o) => o.cleanTracking === clean);
       if (allMatching.length > 0) {
         matchedOrders = allMatching;
-        // Auto-adopt order to targetDate so it counts in today's active manifest
-        let ordersUpdated = false;
         allMatching.forEach((o) => {
-          if (o.shipDate !== targetDate) {
-            o.originalShipDate = o.originalShipDate || o.shipDate;
-            o.shipDate = targetDate;
-            ordersUpdated = true;
-          }
+          o.isDispatched = true;
+          o.actualScanDate = targetDate;
+          o.actualScanTime = scan.scanTime || '';
         });
-        if (ordersUpdated) {
-          SyncService.saveLocalOrders(state.orders);
-        }
       }
     }
 
@@ -661,7 +668,7 @@
       )
     );
 
-    // 2b. Fallback Order ID across ALL dates
+    // 2b. Fallback Order ID across ALL dates WITHOUT changing o.shipDate!
     if (matchedByOrderId.length === 0) {
       const allMatchingOrderId = state.orders.filter((o) => 
         o.orderId === raw || 
@@ -670,17 +677,11 @@
       );
       if (allMatchingOrderId.length > 0) {
         matchedByOrderId = allMatchingOrderId;
-        let ordersUpdated = false;
         allMatchingOrderId.forEach((o) => {
-          if (o.shipDate !== targetDate) {
-            o.originalShipDate = o.originalShipDate || o.shipDate;
-            o.shipDate = targetDate;
-            ordersUpdated = true;
-          }
+          o.isDispatched = true;
+          o.actualScanDate = targetDate;
+          o.actualScanTime = scan.scanTime || '';
         });
-        if (ordersUpdated) {
-          SyncService.saveLocalOrders(state.orders);
-        }
       }
     }
 
@@ -1163,13 +1164,14 @@
 
     const effectiveTargetDate = targetDate || state.activeDate;
 
-    // Index existing state orders into quick lookup maps
+    // Index existing state orders FOR THIS TARGET DATE ONLY into quick lookup maps
     const trackingSkuMap = new Map();
     const trackingOnlyMap = new Map();
     const orderSkuMap = new Map();
     const orderOnlyMap = new Map();
 
     state.orders.forEach((o) => {
+      if (o.shipDate !== effectiveTargetDate) return;
       const cleanTrk = o.cleanTracking ? String(o.cleanTracking).trim() : '';
       const orderId = o.orderId ? String(o.orderId).trim() : '';
       const sku = o.sku ? String(o.sku).trim() : '';
@@ -1319,17 +1321,19 @@
   }
 
   let isSyncingCloud = false;
+  let pendingSyncManual = null;
   async function syncWithCloud(isManual = false) {
-    if (isSyncingCloud) return;
+    if (isSyncingCloud) {
+      pendingSyncManual = Boolean(pendingSyncManual || isManual);
+      return;
+    }
     isSyncingCloud = true;
+    const syncedDate = state.activeDate;
     updateCloudSyncStatusUi('syncing');
 
     try {
-      const targetDate = state.activeDate;
+      const targetDate = syncedDate;
       const cloudData = await SyncService.fetchCloudData(targetDate);
-
-      let scansAdded = 0;
-      let ordersChanged = false;
 
       if (cloudData) {
         // 1. Merge Scans from Cloud
@@ -1356,19 +1360,14 @@
               }
 
               state.scans.unshift(cs);
-              scansAdded++;
             }
           });
         }
 
         // 2. Sync Orders from Cloud (Cloud is authoritative when populated, replacing stale/bloated local cache)
         if (Array.isArray(cloudData.orders) && cloudData.orders.length > 0) {
-          const prevLocalCount = state.orders.filter((o) => o.shipDate === targetDate).length;
           state.orders = state.orders.filter((o) => o.shipDate !== targetDate);
-          const res = processAndDeduplicateOrders(cloudData.orders, targetDate);
-          if (res.added > 0 || prevLocalCount !== res.added) {
-            ordersChanged = true;
-          }
+          processAndDeduplicateOrders(cloudData.orders, targetDate);
         }
       }
 
@@ -1384,12 +1383,10 @@
         SyncService.broadcastOrders(state.orders);
       }
 
-      if (scansAdded > 0 || ordersChanged || isManual) {
-        SyncService.saveLocalScans(state.scans);
-        SyncService.saveLocalOrders(state.orders);
-        reconcileScansAndOrders();
-        renderAll();
-      }
+      SyncService.saveLocalScans(state.scans);
+      SyncService.saveLocalOrders(state.orders);
+      reconcileScansAndOrders();
+      renderAll();
 
       updateCloudSyncStatusUi('synced');
 
@@ -1408,6 +1405,11 @@
       updateCloudSyncStatusUi('offline');
     } finally {
       isSyncingCloud = false;
+      if (pendingSyncManual !== null || state.activeDate !== syncedDate) {
+        const nextManual = Boolean(pendingSyncManual);
+        pendingSyncManual = null;
+        syncWithCloud(nextManual);
+      }
     }
   }
 
