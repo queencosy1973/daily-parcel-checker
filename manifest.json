@@ -2,7 +2,7 @@
   "name": "QueenCosy Fast Scan — ยิงสแกนพัสดุขึ้นรถ",
   "short_name": "QC Fast Scan",
   "description": "ระบบยิงสแกนพัสดุขึ้นรถแบบไฟจราจร 4 สี + เสียงพูดไทย + ดักจับออเดอร์ยกเลิก สำหรับจุดโหลด QueenCosy",
-  "start_url": "/fast-scan.html",
+  "start_url": "/fast-scan",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",

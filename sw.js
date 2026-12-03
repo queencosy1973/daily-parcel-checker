@@ -1,10 +1,11 @@
 /**
  * QueenCosy Fast Scan - Offline-First Service Worker
  * Caches core app shell assets so the loading-bay PWA opens instantly even with weak parking-lot Wi-Fi/4G.
+ * Compatible with both Vercel cleanUrls (/fast-scan) and static servers (/fast-scan.html).
  */
-const CACHE_NAME = 'qc-fast-scan-v4.0';
+const CACHE_NAME = 'qc-fast-scan-v4.1';
 const SHELL_ASSETS = [
-  './fast-scan.html',
+  './fast-scan',
   './fast-scan.js',
   './fast-scan-audio.js',
   './fast-scan-camera.js',
@@ -19,7 +20,17 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(
+        SHELL_ASSETS.map((asset) =>
+          fetch(asset).then((res) => {
+            if (res && res.status === 200 && !res.redirected) {
+              return cache.put(asset, res);
+            }
+          }).catch(() => {})
+        )
+      )
+    )
   );
   self.skipWaiting();
 });
@@ -38,16 +49,16 @@ self.addEventListener('fetch', (event) => {
   // Never intercept Supabase API calls (network-only for live database sync)
   if (url.includes('supabase.co') || event.request.method !== 'GET') return;
 
-  // Network-first with cache fallback for HTML/JS/CSS so Vercel updates apply immediately when online
+  // Network-first with cache fallback so Vercel updates apply immediately when online
   event.respondWith(
     fetch(event.request)
       .then((res) => {
-        if (res && res.status === 200) {
+        if (res && res.status === 200 && !res.redirected) {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(event.request, { ignoreSearch: true }))
   );
 });
