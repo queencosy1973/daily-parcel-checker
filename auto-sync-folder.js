@@ -535,11 +535,17 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
   console.log(`📂 กำลังซิงค์โฟลเดอร์เดือน: ${monthFolderName} (${yearMonth})`);
   console.log(`=============================================================`);
 
-  // Pre-fetch all scans of this month to cross-match orders scanned on next morning's truck load
+  // Pre-fetch all scans of this month AND next month to cross-match orders scanned on next day / cross-month truck load
   const monthScanMap = new Map();
   try {
-    const monthlyBatches = await SyncService.fetchMonthlyCloudData(yearMonth);
-    monthlyBatches.forEach((b) => {
+    const [yr, mo] = yearMonth.split('-').map(Number);
+    const nextDateObj = new Date(yr, mo, 1); // JS month is 0-indexed, so mo = next month
+    const nextYearMonth = `${nextDateObj.getFullYear()}-${String(nextDateObj.getMonth() + 1).padStart(2, '0')}`;
+    const [monthlyBatches, nextMonthBatches] = await Promise.all([
+      SyncService.fetchMonthlyCloudData(yearMonth),
+      SyncService.fetchMonthlyCloudData(nextYearMonth).catch(() => [])
+    ]);
+    [...monthlyBatches, ...nextMonthBatches].forEach((b) => {
       (b.scans || []).forEach((s) => {
         if (s.cleanTracking && !monthScanMap.has(s.cleanTracking)) {
           monthScanMap.set(s.cleanTracking, { scanDate: s.scanDate || b.date, scanTime: s.scanTime || '' });
