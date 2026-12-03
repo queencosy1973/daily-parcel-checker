@@ -23,7 +23,8 @@
     currentFilter: 'all', // 'all', 'missing', 'scanned', 'extra', 'issues'
     searchQuery: '',
     carrierFilter: 'all',
-    mobileScannerActive: false
+    mobileScannerActive: false,
+    scanMode: 'DISPATCH' // 'DISPATCH' (ยิงขึ้นรถปกติ) | 'PULLBACK' (ยิงดึงของลง/ยกเลิกกลางทาง)
   };
 
   function getTodayString() {
@@ -480,8 +481,10 @@
     // 1. พัสดุต้องส่ง (Tracking ไม่ซ้ำ) - SUMIFS(M, N, Date)
     const uniqueOrdersCount = Object.keys(orderTrackingCounts).length;
 
-    // Filter Scans for Target Date
-    const todayScans = state.scans.filter((s) => s.scanDate === targetDate);
+    // Filter Scans for Target Date (exclude pulled-back / cancelled mid-dispatch scans from active dispatch counts)
+    const allTodayScans = state.scans.filter((s) => s.scanDate === targetDate);
+    const pulledBackScansCount = allTodayScans.filter((s) => s.isPulledBack).length;
+    const todayScans = allTodayScans.filter((s) => !s.isBlocked && !s.isPulledBack);
 
     // Map of clean tracking -> count of scans today, plus set of all scanned trackings across any day
     const scanTrackingCounts = {};
@@ -494,7 +497,7 @@
 
     const allScannedTrackings = new Set();
     state.scans.forEach((s) => {
-      if (s.cleanTracking) allScannedTrackings.add(s.cleanTracking);
+      if (s.cleanTracking && !s.isBlocked && !s.isPulledBack) allScannedTrackings.add(s.cleanTracking);
     });
     todayOrders.forEach((o) => {
       if (o.isDispatched && o.cleanTracking) allScannedTrackings.add(o.cleanTracking);
@@ -566,6 +569,7 @@
       invalidDataCount,
       untrackedOrdersCount: untrackedOrders.length,
       cancelledOrdersCount: cancelledOrders.length,
+      pulledBackScansCount,
       completionRate
     };
   }
@@ -595,9 +599,9 @@
       }
     }
 
-    // Count scans for this tracking on this ship date or any loaded scan date (e.g., scanned next morning)
-    const scanCountSameDay = state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking).length;
-    const scanCountAnyDay = state.scans.filter((s) => s.cleanTracking === order.cleanTracking).length;
+    // Count active scans (excluding pulled-back mid-dispatch cancellations)
+    const scanCountSameDay = state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking && !s.isBlocked && !s.isPulledBack).length;
+    const scanCountAnyDay = state.scans.filter((s) => s.cleanTracking === order.cleanTracking && !s.isBlocked && !s.isPulledBack).length;
     const scanCount = scanCountSameDay > 0 ? scanCountSameDay : (scanCountAnyDay > 0 ? 1 : (order.isDispatched ? 1 : 0));
 
     if (scanCount === 0) {
@@ -847,8 +851,45 @@
     // Use clean tracking from scan OR from matched order if scanned by Order ID
     const effectiveClean = clean || (matchedOrder ? matchedOrder.cleanTracking : '');
 
-    // CHECK IF ALREADY SCANNED TODAY -> HARD BLOCK DUPLICATES!
-    const existingScansToday = effectiveClean ? state.scans.filter((s) => s.scanDate === targetDate && s.cleanTracking === effectiveClean && !s.isBlocked) : [];
+    // -------------------------------------------------------------------------
+    // PULL-BACK MODE (โหมดดึงของลงจากรถ / ลูกค้ายกเลิกกลางทางก่อนรถขนส่งออก)
+    // -------------------------------------------------------------------------
+    if (state.scanMode === 'PULLBACK') {
+      const targetScan = effectiveClean
+        ? state.scans.find((s) => s.cleanTracking === effectiveClean && !s.isBlocked && !s.isPulledBack && s.scanDate === targetDate)
+          || state.scans.find((s) => s.cleanTracking === effectiveClean && !s.isBlocked && !s.isPulledBack)
+        : null;
+
+      if (!targetScan) {
+        if (triggerFeedback) {
+          AudioFeedback.error();
+          showPullBackFeedback(raw, null, false);
+        }
+        return false;
+      }
+
+      const now = new Date();
+      const timeStr = now.toTimeString().split(' ')[0];
+      targetScan.isPulledBack = true;
+      targetScan.pulledBackAt = timeStr;
+      targetScan.pulledBackDate = targetDate;
+      targetScan.pulledBackBy = scannerName;
+      targetScan.pulledBackReason = 'ลูกค้ายกเลิกกลางทาง (ดึงของลงก่อนรถออก)';
+
+      SyncService.saveLocalScans(state.scans);
+      SyncService.broadcastScans(state.scans);
+      triggerCloudPushDebounced(targetScan.scanDate || targetDate);
+
+      if (triggerFeedback) {
+        AudioFeedback.success();
+        showPullBackFeedback(raw, targetScan, true);
+        renderAll();
+      }
+      return true;
+    }
+
+    // CHECK IF ALREADY SCANNED TODAY -> HARD BLOCK DUPLICATES! (ignore previously pulled-back records)
+    const existingScansToday = effectiveClean ? state.scans.filter((s) => s.scanDate === targetDate && s.cleanTracking === effectiveClean && !s.isBlocked && !s.isPulledBack) : [];
     const isDuplicate = existingScansToday.length > 0;
 
     if (isDuplicate) {
@@ -906,6 +947,62 @@
       renderAll();
     }
     return true;
+  }
+
+  function showPullBackFeedback(trackingId, scanRecord, found) {
+    const hud = $('scan-hud-banner');
+    const hudMobile = $('scan-hud-mobile');
+    [hud, hudMobile].forEach((el) => {
+      if (!el) return;
+      if (found && scanRecord) {
+        el.className = 'p-3.5 rounded-xl border-2 border-amber-500 bg-amber-50 text-amber-950 shadow-sm flex items-start gap-3';
+        el.innerHTML = `
+          <div class="shrink-0 mt-0.5 text-amber-600"><i data-lucide="undo-2" class="w-6 h-6"></i></div>
+          <div class="flex-1 min-w-0">
+            <div class="font-bold text-sm sm:text-base text-amber-900">↩️ ดึงพัสดุลงจากรถสำเร็จ (คืนสต็อกโรงงานแล้ว)</div>
+            <div class="text-xs text-amber-800 font-mono mt-0.5">Tracking: ${escapeHtml(scanRecord.trackingId || trackingId)} | Order: ${escapeHtml(scanRecord.matchedOrderId || '-')}</div>
+            <div class="text-[11px] text-amber-700 mt-0.5">ยิงขึ้นเมื่อ ${escapeHtml(scanRecord.scanTime || '-')} → ดึงลงเมื่อ <strong>${escapeHtml(scanRecord.pulledBackAt || '-')} น.</strong> โดย <strong>${escapeHtml(scanRecord.pulledBackBy || '-')}</strong> (เก็บประวัติไว้ให้ Audit ตรวจสอบครบถ้วน)</div>
+          </div>
+        `;
+      } else {
+        el.className = 'p-3.5 rounded-xl border-2 border-slate-300 bg-slate-100 text-slate-800 shadow-sm flex items-start gap-3';
+        el.innerHTML = `
+          <div class="shrink-0 mt-0.5 text-slate-500"><i data-lucide="info" class="w-6 h-6"></i></div>
+          <div class="flex-1 min-w-0">
+            <div class="font-bold text-sm text-slate-800">ไม่พบประวัติยิงขึ้นรถของเลข ${escapeHtml(trackingId)}</div>
+            <div class="text-xs text-slate-600 mt-0.5">เลขพัสดุนี้ยังไม่ได้ถูกยิงขึ้นรถ (หรือถูกดึงลงไปแล้วก่อนหน้านี้)</div>
+          </div>
+        `;
+      }
+    });
+    lucide.createIcons();
+  }
+
+  function togglePullBackScan(scanId, shouldPullBack) {
+    const scan = state.scans.find((s) => s.id === scanId);
+    if (!scan) return;
+    const scannerName = ($('input-scanner-name')?.value || state.scannerName || 'เจ้าหน้าที่คลัง').trim();
+    const now = new Date();
+    const timeStr = now.toTimeString().split(' ')[0];
+
+    if (shouldPullBack) {
+      scan.isPulledBack = true;
+      scan.pulledBackAt = timeStr;
+      scan.pulledBackDate = state.activeDate;
+      scan.pulledBackBy = scannerName;
+      scan.pulledBackReason = 'ลูกค้ายกเลิกกลางทาง (ดึงของลงก่อนรถออก)';
+      showPullBackFeedback(scan.trackingId, scan, true);
+    } else {
+      scan.isPulledBack = false;
+      scan.pulledBackAt = '';
+      scan.pulledBackBy = '';
+      scan.pulledBackReason = '';
+    }
+
+    SyncService.saveLocalScans(state.scans);
+    SyncService.broadcastScans(state.scans);
+    triggerCloudPushDebounced(scan.scanDate || state.activeDate);
+    renderAll();
   }
 
   function showDuplicateBlockedFeedback(trackingId, prevScan, matchedOrder) {
@@ -1344,29 +1441,39 @@
 
       const mergeCloudScans = (scansList, fallbackDate) => {
         if (!Array.isArray(scansList) || scansList.length === 0) return;
-        const localScanIds = new Set(state.scans.map((s) => s.id));
-        const localCleanDateMap = new Set(state.scans.map((s) => `${s.scanDate}|${s.cleanTracking}`));
+        const localById = new Map(state.scans.map((s) => [s.id, s]));
+        const localByCleanDate = new Map(state.scans.map((s) => [`${s.scanDate}|${s.cleanTracking}`, s]));
 
         scansList.forEach((cs) => {
           const clean = cs.cleanTracking || normalizeTracking(cs.trackingId);
           const cleanKey = `${cs.scanDate || fallbackDate}|${clean}`;
-          if (!localScanIds.has(cs.id) && !localCleanDateMap.has(cleanKey)) {
-            localScanIds.add(cs.id);
-            localCleanDateMap.add(cleanKey);
-
-            const resolution = resolveScanMatch(cs);
-            if (resolution.order) {
-              cs.matchedOrderId = resolution.order.orderId;
-              cs.matchedSku = resolution.order.sku;
-              cs.matchedQty = resolution.order.qty;
-              cs.matchedCarrier = resolution.order.carrier;
-              cs.matchResult = resolution.result;
-            } else if (!cs.matchResult) {
-              cs.matchResult = resolution.result;
+          const existingLocal = localById.get(cs.id) || localByCleanDate.get(cleanKey);
+          if (existingLocal) {
+            // Propagate pulled-back status from cloud if marked on another device
+            if (cs.isPulledBack && !existingLocal.isPulledBack) {
+              existingLocal.isPulledBack = true;
+              existingLocal.pulledBackAt = cs.pulledBackAt || '';
+              existingLocal.pulledBackDate = cs.pulledBackDate || '';
+              existingLocal.pulledBackBy = cs.pulledBackBy || '';
+              existingLocal.pulledBackReason = cs.pulledBackReason || '';
             }
-
-            state.scans.unshift(cs);
+            return;
           }
+          localById.set(cs.id, cs);
+          localByCleanDate.set(cleanKey, cs);
+
+          const resolution = resolveScanMatch(cs);
+          if (resolution.order) {
+            cs.matchedOrderId = resolution.order.orderId;
+            cs.matchedSku = resolution.order.sku;
+            cs.matchedQty = resolution.order.qty;
+            cs.matchedCarrier = resolution.order.carrier;
+            cs.matchResult = resolution.result;
+          } else if (!cs.matchResult) {
+            cs.matchResult = resolution.result;
+          }
+
+          state.scans.unshift(cs);
         });
       };
 
@@ -1496,6 +1603,43 @@
         input.focus();
       });
     }
+
+    // Scan Mode Switcher (DISPATCH vs PULLBACK)
+    const setScanMode = (mode) => {
+      state.scanMode = mode === 'PULLBACK' ? 'PULLBACK' : 'DISPATCH';
+      const btnDisp = $('btn-scan-mode-dispatch');
+      const btnPull = $('btn-scan-mode-pullback');
+      const lblText = $('label-barcode-gun-text');
+      const lblWrap = $('label-barcode-gun');
+      const hint = $('scan-mode-hint');
+
+      if (state.scanMode === 'PULLBACK') {
+        if (btnDisp) btnDisp.className = 'py-2 px-2.5 rounded-xl text-[11px] font-bold border-2 border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 transition flex items-center justify-center gap-1.5 cursor-pointer';
+        if (btnPull) btnPull.className = 'py-2 px-2.5 rounded-xl text-[11px] font-bold border-2 border-amber-600 bg-amber-500 text-white shadow-sm transition flex items-center justify-center gap-1.5 cursor-pointer';
+        if (lblText) lblText.textContent = '↩️ ยิงบาร์โค้ดเพื่อดึงพัสดุลงจากรถ (ยกเลิกกลางทาง)';
+        if (lblWrap) lblWrap.className = 'block text-[11px] font-bold text-amber-700 uppercase mb-1 flex items-center justify-between';
+        if (input) {
+          input.placeholder = '↩️ ส่องปืนยิงบาร์โค้ดพัสดุที่ลูกค้ายกเลิกเพื่อดึงออก...';
+          input.className = 'w-full pl-3 pr-10 py-3 text-sm font-mono font-bold tracking-wider rounded-xl border-2 border-amber-500 focus:outline-none focus:ring-4 focus:ring-amber-100 bg-amber-50/40 text-amber-950 placeholder:text-amber-600/70';
+          input.focus();
+        }
+        if (hint) hint.innerHTML = '<strong class="text-amber-800">⚠️ กำลังอยู่ในโหมดดึงของลงจากรถ:</strong> ยิงบาร์โค้ดเดิมเพื่อบันทึกว่าดึงของคืนสต็อกแล้ว (ไม่ลบประวัติเดิม)';
+      } else {
+        if (btnDisp) btnDisp.className = 'py-2 px-2.5 rounded-xl text-[11px] font-bold border-2 border-emerald-600 bg-emerald-600 text-white shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer';
+        if (btnPull) btnPull.className = 'py-2 px-2.5 rounded-xl text-[11px] font-bold border-2 border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 transition flex items-center justify-center gap-1.5 cursor-pointer';
+        if (lblText) lblText.textContent = 'ช่องรับข้อมูลปืนสแกน (Barcode Gun)';
+        if (lblWrap) lblWrap.className = 'block text-[11px] font-bold text-emerald-700 uppercase mb-1 flex items-center justify-between';
+        if (input) {
+          input.placeholder = 'ส่องปืนยิงบาร์โค้ดที่นี่...';
+          input.className = 'w-full pl-3 pr-10 py-3 text-sm font-mono font-bold tracking-wider rounded-xl border-2 border-emerald-500 focus:outline-none focus:ring-4 focus:ring-emerald-100 bg-emerald-50/20 text-slate-900 placeholder:text-slate-400';
+          input.focus();
+        }
+        if (hint) hint.textContent = 'โหมดปกติ: ยิงพัสดุขึ้นรถขนส่ง • หากลูกค้ายกเลิกกลางทางก่อนรถออก ให้สลับเป็น "↩️ ดึงของลง" แล้วยิงซ้ำเพื่อบันทึกคืนสต็อก';
+      }
+    };
+
+    $('btn-scan-mode-dispatch')?.addEventListener('click', () => setScanMode('DISPATCH'));
+    $('btn-scan-mode-pullback')?.addEventListener('click', () => setScanMode('PULLBACK'));
   }
 
   function setupCameraButtons() {
@@ -2337,7 +2481,7 @@
     if (todayScans.length === 0) {
       tbody.innerHTML = `
         <tr>
-          <td colspan="7" class="py-10 text-center text-slate-400">
+          <td colspan="8" class="py-10 text-center text-slate-400">
             <i data-lucide="scan-barcode" class="w-8 h-8 mx-auto mb-2 text-slate-300"></i>
             <div>ยังไม่มีการสแกนพัสดุในวันที่ ${state.activeDate}</div>
             <div class="text-xs text-slate-400 mt-0.5">ใช้ปืนสแกนเนอร์หรือเปิดกล้องเพื่อเริ่มยิงพัสดุ</div>
@@ -2351,18 +2495,25 @@
     let html = '';
     todayScans.forEach((scan, idx) => {
       const match = resolveScanMatch(scan);
-      const matchBadge = getScanMatchBadge(match.result, scan.isDuplicateScan);
+      const isPulled = Boolean(scan.isPulledBack);
+      const matchBadge = isPulled
+        ? `<span class="badge-status bg-amber-100 text-amber-900 border-amber-400 font-bold" title="ดึงของลงเวลา ${escapeHtml(scan.pulledBackAt || '-')} โดย ${escapeHtml(scan.pulledBackBy || '-')}"><i data-lucide="undo-2" class="w-3.5 h-3.5 text-amber-700"></i> ดึงของลงแล้ว (${escapeHtml(scan.pulledBackAt || '')})</span>`
+        : getScanMatchBadge(match.result, scan.isDuplicateScan);
       const displayOrderId = match.order ? match.order.orderId : (scan.matchedOrderId || '-');
       const displaySku = match.order 
         ? `${match.order.sku} (${match.order.qty} ชิ้น)` 
         : (scan.matchedSku ? `${scan.matchedSku} (${scan.matchedQty} ชิ้น)` : '-');
       const displayCarrier = match.order ? match.order.carrier : (scan.matchedCarrier || '');
 
+      const actionBtn = isPulled
+        ? `<button type="button" data-restore-scan="${escapeHtml(scan.id)}" class="btn-restore-scan px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold transition cursor-pointer" title="กู้คืนกลับเป็นสถานะขึ้นรถ">กู้คืน</button>`
+        : `<button type="button" data-pullback-scan="${escapeHtml(scan.id)}" class="btn-pullback-scan px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-[11px] font-bold transition cursor-pointer" title="ลูกค้ายกเลิกกลางทาง — ดึงของลงจากรถคืนสต็อก">↩️ ดึงลง</button>`;
+
       html += `
-        <tr class="hover:bg-slate-50 transition-colors border-b border-slate-100">
+        <tr class="${isPulled ? 'bg-amber-50/45 hover:bg-amber-50/75' : 'hover:bg-slate-50'} transition-colors border-b border-slate-100">
           <td class="py-2.5 px-3.5 text-xs text-slate-400 font-mono text-center">${todayScans.length - idx}</td>
           <td class="py-2.5 px-3.5 text-xs font-mono font-medium text-slate-600">${escapeHtml(scan.scanTime || '')}</td>
-          <td class="py-2.5 px-3.5 text-xs font-bold text-slate-900 font-mono tracking-wider">${escapeHtml(scan.trackingId)}</td>
+          <td class="py-2.5 px-3.5 text-xs font-bold ${isPulled ? 'text-slate-400 line-through' : 'text-slate-900'} font-mono tracking-wider">${escapeHtml(scan.trackingId)}</td>
           <td class="py-2.5 px-3.5 text-xs font-mono font-semibold text-slate-800">${escapeHtml(displayOrderId)}</td>
           <td class="py-2.5 px-3.5 text-xs text-slate-600">
             ${escapeHtml(displaySku)}
@@ -2375,12 +2526,26 @@
             </span>
           </td>
           <td class="py-2.5 px-3.5 text-center">${matchBadge}</td>
+          <td class="py-2.5 px-3 text-center">${actionBtn}</td>
         </tr>
       `;
     });
 
     tbody.innerHTML = html;
     lucide.createIcons();
+
+    tbody.querySelectorAll('.btn-pullback-scan').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.dataset.pullbackScan;
+        if (sid) togglePullBackScan(sid, true);
+      });
+    });
+    tbody.querySelectorAll('.btn-restore-scan').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.dataset.restoreScan;
+        if (sid) togglePullBackScan(sid, false);
+      });
+    });
   }
 
   function getStatusBadge(status) {
