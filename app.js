@@ -193,6 +193,7 @@
     setupReMatchButton();
     setupOrderActionModal();
     setupCloudSyncControls();
+    setupDailyReportControls();
 
     // 4. Check if Mobile View requested via URL hash
     if (window.location.hash === '#scanner' || window.innerWidth < 768) {
@@ -421,6 +422,7 @@
       }
 
       renderAll();
+      syncWithCloud(false);
     } else {
       // Month mode
       if (btnMonth) {
@@ -521,10 +523,24 @@
     const notScannedOrdersCount = Math.max(0, uniqueOrdersCount - scannedOrdersCount);
 
     // 6. สแกนเกินรายการส่ง (พัสดุ) - Unique scans not present in today's orders
+    // Distinguish scans that match OTHER days' orders vs truly unmatched scans
+    const otherDayOrderTrks = new Set();
+    state.orders.forEach((o) => {
+      if (o.shipDate !== targetDate && o.cleanTracking) {
+        otherDayOrderTrks.add(o.cleanTracking);
+      }
+    });
     let extraScansCount = 0;
+    let crossDayExtraScansCount = 0;
+    let unmatchedExtraScansCount = 0;
     Object.keys(scanTrackingCounts).forEach((trk) => {
       if (!orderTrackingCounts[trk]) {
         extraScansCount++;
+        if (otherDayOrderTrks.has(trk)) {
+          crossDayExtraScansCount++;
+        } else {
+          unmatchedExtraScansCount++;
+        }
       }
     });
 
@@ -564,6 +580,8 @@
       totalScansCount,
       uniqueScansCount,
       extraScansCount,
+      crossDayExtraScansCount,
+      unmatchedExtraScansCount,
       duplicateScansCount,
       duplicateOrdersCount,
       invalidDataCount,
@@ -1752,6 +1770,18 @@
 
     // 6. Extra Scans (สแกนเกินรายการส่ง พัสดุ)
     if ($('kpi-extra-scans')) $('kpi-extra-scans').innerText = kpis.extraScansCount.toLocaleString();
+    if ($('kpi-extra-scans-sub')) {
+      if (kpis.crossDayExtraScansCount > 0) {
+        $('kpi-extra-scans-sub').innerText = `สแกนย้อนหลังวันอื่น ${kpis.crossDayExtraScansCount} • ยังไม่พบออเดอร์ ${kpis.unmatchedExtraScansCount}`;
+      } else {
+        $('kpi-extra-scans-sub').innerText = 'ยิงสแกนรอบวันอื่น หรือยังไม่อัปโหลดไฟล์';
+      }
+    }
+
+    // Daily Report Header Date Badge
+    const thaiDateText = formatThaiDateBadge(state.activeDate);
+    if ($('daily-report-date-badge')) $('daily-report-date-badge').innerText = `${thaiDateText} (${state.activeDate})`;
+    if ($('daily-carrier-date-label')) $('daily-carrier-date-label').innerText = thaiDateText;
 
     // 7. Duplicate Scans (สแกนซ้ำในวันเดียวกัน ครั้งเกิน)
     if ($('kpi-duplicate-scans')) $('kpi-duplicate-scans').innerText = kpis.duplicateScansCount.toLocaleString();
@@ -1786,6 +1816,134 @@
     if ($('badge-count-untracked')) $('badge-count-untracked').innerText = (kpis.untrackedOrdersCount + kpis.cancelledOrdersCount);
 
     renderUntrackedAlerts(kpis);
+    renderDailyCarrierBreakdown();
+    renderDailyMissingPreview();
+  }
+
+  function jumpToDailyOrdersFilter(filterType) {
+    switchTab('tab-orders');
+    state.currentFilter = filterType;
+    document.querySelectorAll('.filter-pill').forEach((b) => {
+      if (b.dataset.filter === filterType) {
+        b.classList.add('active', 'bg-emerald-600', 'text-white');
+        b.classList.remove('bg-slate-100', 'text-slate-700');
+      } else {
+        b.classList.remove('active', 'bg-emerald-600', 'text-white');
+        if (!b.classList.contains('bg-amber-50')) {
+          b.classList.add('bg-slate-100', 'text-slate-700');
+        }
+      }
+    });
+    renderOrdersTable();
+  }
+
+  function setupDailyReportControls() {
+    $('card-kpi-orders')?.addEventListener('click', () => jumpToDailyOrdersFilter('all'));
+    $('card-kpi-scanned')?.addEventListener('click', () => jumpToDailyOrdersFilter('scanned'));
+    $('card-kpi-missing')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
+    $('card-kpi-scans')?.addEventListener('click', () => switchTab('tab-scan'));
+    $('btn-daily-jump-missing')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
+    $('btn-daily-missing-see-all')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
+    $('btn-daily-export-quick')?.addEventListener('click', () => exportToExcel());
+  }
+
+  function renderDailyCarrierBreakdown() {
+    const tbody = $('daily-carrier-breakdown-body');
+    if (!tbody) return;
+
+    const targetDate = state.activeDate;
+    const activeOrders = state.orders.filter((o) =>
+      o.shipDate === targetDate &&
+      !o.isCancelled &&
+      !(o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))) &&
+      Boolean(o.cleanTracking)
+    );
+
+    if (activeOrders.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-slate-400">ไม่มีรายการคำสั่งซื้อของวันที่ ${escapeHtml(formatThaiDateBadge(targetDate))}</td></tr>`;
+      return;
+    }
+
+    const byCarrier = {};
+    const seenTrkByCarrier = {};
+    activeOrders.forEach((o) => {
+      const c = o.carrier || 'ทั่วไป';
+      if (!byCarrier[c]) {
+        byCarrier[c] = { total: 0, scanned: 0, missing: 0 };
+        seenTrkByCarrier[c] = new Set();
+      }
+      if (seenTrkByCarrier[c].has(o.cleanTracking)) return;
+      seenTrkByCarrier[c].add(o.cleanTracking);
+
+      byCarrier[c].total++;
+      const st = getOrderStatus(o);
+      if (st === 'สแกนแล้ว' || st === 'สแกนซ้ำ') {
+        byCarrier[c].scanned++;
+      } else if (st === 'ยังไม่สแกน / ตกหล่น') {
+        byCarrier[c].missing++;
+      }
+    });
+
+    const rowsHtml = Object.entries(byCarrier)
+      .sort((a, b) => b[1].total - a[1].total)
+      .map(([carrier, stats]) => {
+        const pct = stats.total > 0 ? Math.round((stats.scanned / stats.total) * 100) : 0;
+        return `
+          <tr class="hover:bg-slate-50 transition">
+            <td class="py-2.5 px-3.5 font-semibold text-slate-800">${escapeHtml(carrier)}</td>
+            <td class="py-2.5 px-2.5 text-center font-mono font-bold text-slate-800">${stats.total}</td>
+            <td class="py-2.5 px-2.5 text-center font-mono font-bold text-emerald-600">${stats.scanned}</td>
+            <td class="py-2.5 px-2.5 text-center font-mono font-bold ${stats.missing > 0 ? 'text-rose-600' : 'text-slate-400'}">${stats.missing}</td>
+            <td class="py-2.5 px-3 text-right">
+              <div class="inline-flex items-center gap-2">
+                <div class="w-16 bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                  <div class="bg-emerald-500 h-1.5" style="width: ${pct}%"></div>
+                </div>
+                <span class="font-mono font-bold text-[11px] ${pct === 100 ? 'text-emerald-600' : 'text-slate-600'}">${pct}%</span>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+    tbody.innerHTML = rowsHtml;
+  }
+
+  function renderDailyMissingPreview() {
+    const tbody = $('daily-missing-preview-body');
+    const countEl = $('daily-missing-preview-count');
+    if (!tbody) return;
+
+    const targetDate = state.activeDate;
+    const missingOrders = state.orders.filter((o) =>
+      o.shipDate === targetDate && getOrderStatus(o) === 'ยังไม่สแกน / ตกหล่น'
+    );
+
+    if (countEl) countEl.innerText = missingOrders.length.toLocaleString();
+
+    if (missingOrders.length === 0) {
+      const hasAnyOrders = state.orders.some((o) => o.shipDate === targetDate);
+      tbody.innerHTML = hasAnyOrders
+        ? `<tr><td colspan="4" class="py-6 text-center text-emerald-600 font-bold">✅ ยอดเยี่ยม! สแกนครบทุกกล่องของวันที่ ${escapeHtml(formatThaiDateBadge(targetDate))} แล้ว</td></tr>`
+        : `<tr><td colspan="4" class="py-6 text-center text-slate-400">ยังไม่มีรายการคำสั่งซื้อของวันนี้</td></tr>`;
+      return;
+    }
+
+    const previewList = missingOrders.slice(0, 20);
+    let html = previewList.map((o, idx) => `
+      <tr class="hover:bg-rose-50/40 transition">
+        <td class="py-2 px-3 text-center font-mono text-slate-400">${idx + 1}</td>
+        <td class="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">${escapeHtml(o.trackingId || '-')}</td>
+        <td class="py-2 px-3 text-slate-700 max-w-[180px] truncate" title="${escapeHtml(o.sku || '')}">${escapeHtml(o.sku || '-')}</td>
+        <td class="py-2 px-3"><span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">${escapeHtml(o.carrier || '-')}</span></td>
+      </tr>
+    `).join('');
+
+    if (missingOrders.length > 20) {
+      html += `<tr><td colspan="4" class="py-2 px-3 text-center text-[11px] font-semibold text-rose-700 bg-rose-50/60">และอีก ${missingOrders.length - 20} รายการ — กด "ดูทั้งหมดในแท็บ 2" ด้านบนครับ</td></tr>`;
+    }
+
+    tbody.innerHTML = html;
   }
 
   function renderUntrackedAlerts(kpis) {
@@ -2596,7 +2754,10 @@
 
     const current = sel.value;
     const carriers = new Set();
-    state.orders.forEach((o) => {
+    const sourceList = state.viewMode === 'month'
+      ? (state.monthlyOrders || [])
+      : state.orders.filter((o) => o.shipDate === state.activeDate);
+    sourceList.forEach((o) => {
       if (o.carrier) carriers.add(o.carrier.trim());
     });
 
@@ -2605,7 +2766,7 @@
       opts += `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`;
     });
     sel.innerHTML = opts;
-    sel.value = current || 'all';
+    sel.value = carriers.has(current) ? current : 'all';
   }
 
   // =========================================================================
@@ -3438,30 +3599,44 @@
   }
 
   function exportToExcel() {
+    const targetDate = state.activeDate;
     const kpis = calculateKPIs();
     const wb = XLSX.utils.book_new();
 
+    const dailyOrders = state.orders.filter((o) => o.shipDate === targetDate);
+    const dailyScans = state.scans.filter((s) => s.scanDate === targetDate);
+
     // 1. Sheet 1: สรุปรายวัน
     const summaryData = [
-      ['ตรวจเช็คพัสดุส่งออกต่อวัน', '', '', ''],
+      ['ตรวจเช็คพัสดุส่งออกรายวัน (QueenCosy Daily Report)', '', '', ''],
       ['', '', '', ''],
-      ['วันที่ตรวจสอบ', state.activeDate, '', 'วิธีใช้งาน'],
-      ['', '', '', '1. รายการที่ต้องส่ง: กรอก A:H เริ่มแถว 2 หนึ่งแถวต่อหนึ่งพัสดุ'],
-      ['รายการตรวจ', 'จำนวน', '', '2. หลาย SKU ในกล่องเดียว ใส่ เช่น SKU-A x2, SKU-B x1 และจำนวนรวม 3'],
-      ['พัสดุต้องส่ง (Tracking ไม่ซ้ำ)', kpis.uniqueOrdersCount, '', '3. รายการสแกน: วาง Tracking จาก Excel แบบค่าเท่านั้นใน B และใส่วันที่ใน A ทุกแถว'],
-      ['พบสแกนตรงวันแล้ว (พัสดุ)', kpis.scannedOrdersCount, '', '4. เลือกวันที่ใน B3 แล้วใช้ตัวกรองคอลัมน์ผลตรวจเพื่อดูรายการที่ต้องแก้ไข'],
-      ['ยังไม่สแกน (พัสดุ)', kpis.notScannedOrdersCount, '', '5. เลขซ้ำแสดงตัวแดงทั้งสองแท็บ ตรวจซ้ำรวมทุกวันที่เก็บไว้ จับคู่เฉพาะวันเดียวกัน'],
-      ['สแกนทั้งหมด (ครั้ง)', kpis.totalScansCount, '', '6. ช่อง ID เป็นข้อความเพื่อรักษาเลขศูนย์นำหน้า ตัดช่องว่างและไม่แยกตัวพิมพ์เล็ก/ใหญ่'],
-      ['สแกนเลขไม่ซ้ำ (พัสดุ)', kpis.uniqueScansCount, '', '7. กรอกได้แท็บละ 1,000 แถว (2–1001) ห้ามวางทับคอลัมน์สูตรด้านขวา'],
-      ['สแกนเกินรายการส่ง (พัสดุ)', kpis.extraScansCount, '', '8. วันที่ต้องเป็นวันที่จริง ใช้ปี ค.ศ. หาก Excel ทำเลขศูนย์หาย ต้องแก้จากต้นทาง'],
-      ['สแกนซ้ำในวันเดียวกัน (ครั้งเกิน)', kpis.duplicateScansCount, '', '9. เป็นการตรวจพัสดุจากลาเบล ไม่ยืนยัน SKU หรือจำนวนสินค้าที่อยู่ภายในกล่อง'],
-      ['แถวรายการส่งที่ Tracking ซ้ำ', kpis.duplicateOrdersCount, '', ''],
-      ['ข้อมูลไม่ครบ / จำนวนผิด (ทุกวัน)', kpis.invalidDataCount, '', '']
+      ['วันที่ตรวจสอบ', targetDate, formatThaiDateBadge(targetDate), 'ส่งออกเมื่อ: ' + new Date().toLocaleString('th-TH')],
+      ['', '', '', ''],
+      ['รายการตรวจ', 'จำนวน', 'หน่วย', 'หมายเหตุ'],
+      ['พัสดุต้องส่งวันนี้ (Tracking ไม่ซ้ำ)', kpis.uniqueOrdersCount, 'กล่อง', `รวมสินค้าทั้งหมด ${kpis.totalItemsQty} ชิ้น`],
+      ['พบสแกนแล้ว (ของวันนี้)', kpis.scannedOrdersCount, 'กล่อง', `อัตราสำเร็จ ${kpis.completionRate}%`],
+      ['ยังไม่สแกน / ตกหล่นวันนี้', kpis.notScannedOrdersCount, 'กล่อง', 'ดูรายชื่อละเอียดที่แท็บ รายการตกหล่น'],
+      ['ยิงสแกนทั้งหมดวันนี้ (ครั้ง)', kpis.totalScansCount, 'ครั้ง', 'จำนวนครั้งที่ยิงบาร์โค้ดในวันที่เลือก'],
+      ['สแกนเลขไม่ซ้ำวันนี้', kpis.uniqueScansCount, 'กล่อง', 'นับเฉพาะเลขพัสดุที่ไม่ซ้ำกัน'],
+      ['สแกนวันอื่น / รอนำเข้า', kpis.extraScansCount, 'กล่อง', `สแกนย้อนหลังวันอื่น ${kpis.crossDayExtraScansCount || 0} / ยังไม่พบออเดอร์ ${kpis.unmatchedExtraScansCount || 0}`],
+      ['สแกนซ้ำในวันเดียวกัน', kpis.duplicateScansCount, 'ครั้งเกิน', ''],
+      ['แถวรายการส่งที่ Tracking ซ้ำ', kpis.duplicateOrdersCount, 'แถว', ''],
+      ['ข้อมูลไม่ครบ / จำนวนผิด', kpis.invalidDataCount, 'รายการ', '']
     ];
     const wsSummary = XLSX.utils.aoa_to_sheet(summaryData);
     XLSX.utils.book_append_sheet(wb, wsSummary, 'สรุปรายวัน');
 
-    // 2. Sheet 2: รายการที่ต้องส่ง
+    // 2. Sheet 2: รายการตกหล่น (ยังไม่สแกนของวันนี้)
+    const missingOrders = dailyOrders.filter((o) => getOrderStatus(o) === 'ยังไม่สแกน / ตกหล่น');
+    const missingHeader = ['ลำดับ', 'วันที่ต้องส่ง', 'Order ID', 'Tracking ID', 'SKU สินค้า', 'จำนวนชิ้น', 'ขนส่ง', 'ผู้จัดสินค้า', 'หมายเหตุ'];
+    const missingRows = [missingHeader];
+    missingOrders.forEach((o, idx) => {
+      missingRows.push([idx + 1, o.shipDate, o.orderId, o.trackingId, o.sku, o.qty, o.carrier, o.packer, o.notes]);
+    });
+    const wsMissing = XLSX.utils.aoa_to_sheet(missingRows);
+    XLSX.utils.book_append_sheet(wb, wsMissing, 'รายการตกหล่น (ยังไม่สแกน)');
+
+    // 3. Sheet 3: รายการที่ต้องส่ง (เฉพาะวันที่เลือกเท่านั้น!)
     const ordersHeader = [
       'วันที่ต้องส่ง',
       'Order ID',
@@ -3472,18 +3647,17 @@
       'ผู้จัดสินค้า',
       'หมายเหตุ / การแก้ไข',
       'Tracking สำหรับจับคู่',
-      'จำนวนสแกนวันเดียวกัน',
+      'วันที่สแกนขึ้นรถจริง',
       'Tracking ซ้ำในรายการส่ง',
-      'ผลตรวจพัสดุ',
-      'พัสดุไม่ซ้ำ (คำนวณ)',
-      'วันที่สำหรับจับคู่'
+      'ผลตรวจพัสดุ'
     ];
 
     const ordersRows = [ordersHeader];
-    state.orders.forEach((o) => {
-      const scanCount = state.scans.filter((s) => s.scanDate === o.shipDate && s.cleanTracking === o.cleanTracking).length;
-      const dupCount = state.orders.filter((x) => x.shipDate === o.shipDate && x.cleanTracking === o.cleanTracking).length;
+    dailyOrders.forEach((o) => {
+      const dupCount = dailyOrders.filter((x) => x.cleanTracking === o.cleanTracking).length;
       const status = getOrderStatus(o);
+      const scanRec = state.scans.find((s) => s.cleanTracking === o.cleanTracking && !s.isBlocked && !s.isPulledBack);
+      const actualScanStr = o.actualScanDate || (scanRec ? scanRec.scanDate : '');
 
       ordersRows.push([
         o.shipDate,
@@ -3495,55 +3669,47 @@
         o.packer,
         o.notes,
         o.cleanTracking,
-        scanCount,
+        actualScanStr,
         dupCount > 1 ? 'Tracking ซ้ำ' : '',
-        status,
-        1,
-        o.shipDate
+        status
       ]);
     });
     const wsOrders = XLSX.utils.aoa_to_sheet(ordersRows);
-    XLSX.utils.book_append_sheet(wb, wsOrders, 'รายการที่ต้องส่ง');
+    XLSX.utils.book_append_sheet(wb, wsOrders, 'รายการที่ต้องส่งวันนี้');
 
-    // 3. Sheet 3: รายการสแกน
+    // 4. Sheet 4: รายการสแกน (เฉพาะวันที่เลือกเท่านั้น!)
     const scansHeader = [
       'วันที่สแกน',
-      'Tracking ID จาก Excel',
+      'เวลาสแกน',
+      'Tracking ID',
+      'Order ID ที่จับคู่ได้',
+      'SKU สินค้า',
+      'ขนส่ง',
       'ผู้สแกน',
-      'ชื่อไฟล์ต้นทาง / หมายเหตุ',
-      'Tracking สำหรับจับคู่',
-      'จำนวนรายการส่งที่ตรงกัน',
-      'จำนวนสแกนเลขนี้ในวันเดียวกัน',
-      'ผลจับคู่',
-      'เตือนเลขซ้ำ',
-      'Tracking ไม่ซ้ำ (คำนวณ)',
-      'วันที่สำหรับจับคู่'
+      'ช่องทางสแกน',
+      'ผลจับคู่'
     ];
 
     const scansRows = [scansHeader];
-    state.scans.forEach((s) => {
-      const matchCount = state.orders.filter((o) => o.shipDate === s.scanDate && o.cleanTracking === s.cleanTracking).length;
-      const dupScanCount = state.scans.filter((x) => x.scanDate === s.scanDate && x.cleanTracking === s.cleanTracking).length;
-
+    dailyScans.forEach((s) => {
+      const match = resolveScanMatch(s);
       scansRows.push([
         s.scanDate,
+        s.scanTime || '',
         s.trackingId,
+        match.order ? match.order.orderId : (s.matchedOrderId || ''),
+        match.order ? match.order.sku : (s.matchedSku || ''),
+        match.order ? match.order.carrier : (s.matchedCarrier || ''),
         s.scanner,
         s.source,
-        s.cleanTracking,
-        matchCount,
-        dupScanCount,
-        s.matchResult,
-        dupScanCount > 1 ? 'Tracking ซ้ำ' : '',
-        1,
-        s.scanDate
+        s.isPulledBack ? 'ดึงของลงแล้ว' : (match.result || s.matchResult || '')
       ]);
     });
     const wsScans = XLSX.utils.aoa_to_sheet(scansRows);
-    XLSX.utils.book_append_sheet(wb, wsScans, 'รายการสแกน');
+    XLSX.utils.book_append_sheet(wb, wsScans, 'รายการสแกนวันนี้');
 
     // Save File
-    const fileName = `ตรวจเช็คพัสดุส่งออก_${state.activeDate}.xlsx`;
+    const fileName = `ตรวจเช็คพัสดุส่งออก_รายวัน_${targetDate}.xlsx`;
     XLSX.writeFile(wb, fileName);
   }
 
