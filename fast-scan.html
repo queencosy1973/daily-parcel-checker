@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#020617">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="QC Fast Scan">
+  <title>QueenCosy Fast Scan — ยิงสแกนพัสดุขึ้นรถ</title>
+
+  <link rel="manifest" href="manifest.json">
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+
+  <!-- Local Vendor Libraries (Fast + Offline-ready) -->
+  <script src="xlsx.full.min.js"></script>
+  <script src="html5-qrcode.min.js"></script>
+  <script src="supabase.min.js"></script>
+
+  <link rel="stylesheet" href="style.css">
+  <style>
+    body {
+      overscroll-behavior-y: contain;
+      touch-action: manipulation;
+    }
+    @keyframes scan-laser {
+      0%, 100% { top: 18%; opacity: 0.75; }
+      50% { top: 80%; opacity: 1; }
+    }
+    .laser-line {
+      animation: scan-laser 1.8s ease-in-out infinite;
+    }
+    @keyframes red-flash-alarm {
+      0%, 100% { background-color: rgba(185, 28, 28, 0.98); }
+      50% { background-color: rgba(239, 68, 68, 0.98); }
+    }
+    .animate-red-alarm {
+      animation: red-flash-alarm 0.45s ease-in-out infinite;
+    }
+    #fs-camera-reader video {
+      width: 100% !important;
+      height: 100% !important;
+      object-fit: cover !important;
+    }
+    /* Hide Html5Qrcode default borders/shaded overlays for sleek custom viewfinder */
+    #fs-camera-reader__scan_region img {
+      display: none !important;
+    }
+    #fs-camera-reader__dashboard {
+      display: none !important;
+    }
+  </style>
+</head>
+<body id="fast-scan-app" class="bg-slate-950 text-slate-100 min-h-screen flex flex-col select-none">
+
+  <!-- ========================================================================= -->
+  <!-- TOP STICKY HEADER -->
+  <!-- ========================================================================= -->
+  <header class="bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2.5 sticky top-0 z-30">
+    <div class="max-w-md mx-auto flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center font-black text-slate-950 text-sm shadow-lg shrink-0">
+          QC
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <h1 class="text-sm font-black text-white tracking-tight truncate">Fast Scan</h1>
+            <span class="px-1.5 py-0.5 rounded text-[9px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">v4.0</span>
+          </div>
+          <div class="text-[11px] text-slate-400 font-semibold" id="fs-date-display">-</div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="fs-sync-badge" title="แตะเพื่อซิงค์ข้อมูลล่าสุดจาก Cloud" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-pointer">
+          <span class="w-2 h-2 rounded-full bg-emerald-400"></span> Cloud Online
+        </button>
+        <button id="btn-open-import-modal" title="นำเข้าไฟล์ออเดอร์ & Blacklist 1 คลิก" class="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow active:scale-95 transition">
+          <i data-lucide="file-up" class="w-4 h-4"></i>
+        </button>
+        <button id="btn-open-settings" title="ตั้งค่าเสียงและผู้สแกน" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 active:scale-95 transition">
+          <i data-lucide="settings" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ========================================================================= -->
+  <!-- MAIN MOBILE COCKPIT -->
+  <!-- ========================================================================= -->
+  <main class="flex-1 max-w-md w-full mx-auto px-3 py-2.5 space-y-2.5 flex flex-col">
+
+    <!-- LIVE PROGRESS & STATS STRIP -->
+    <section class="bg-slate-900 rounded-2xl p-3 border border-slate-800 space-y-2">
+      <div class="flex items-center justify-between">
+        <div class="flex items-baseline gap-1.5">
+          <span class="text-xs font-bold text-slate-400">ขึ้นรถวันนี้</span>
+          <span id="fs-stat-scanned" class="font-mono text-2xl font-black text-emerald-400">0</span>
+          <span id="fs-stat-target" class="font-mono text-sm font-bold text-slate-500"></span>
+        </div>
+        <div class="flex items-center gap-2 text-[11px] font-bold">
+          <span class="px-2 py-0.5 rounded-lg bg-red-950/80 text-red-300 border border-red-800/60" title="จำนวน Blacklist ออเดอร์ยกเลิกที่ดักจับอยู่">
+            🛡️ Blacklist: <span id="fs-stat-blacklist" class="font-mono">0</span>
+          </span>
+          <span class="px-2 py-0.5 rounded-lg bg-rose-600/20 text-rose-300 border border-rose-500/40" title="ออเดอร์ยกเลิกที่ดักจับได้วันนี้">
+            🛑 ดักได้: <span id="fs-stat-blocked" class="font-mono">0</span>
+          </span>
+        </div>
+      </div>
+      <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+        <div id="fs-progress-bar" class="h-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all duration-300" style="width: 0%"></div>
+      </div>
+      <div class="flex items-center justify-between text-[10px] text-slate-400">
+        <span>เช็กซ้ำย้อนหลัง 7 วัน + กล่องรอง Flash</span>
+        <span id="fs-progress-pct" class="font-bold text-emerald-300">พร้อมสแกน</span>
+      </div>
+    </section>
+
+    <!-- DUAL MODE SWITCHER -->
+    <div class="bg-slate-900 p-1 rounded-2xl border border-slate-800 flex gap-1">
+      <button id="btn-mode-camera" class="flex-1 py-2.5 px-3 rounded-xl text-xs font-black bg-emerald-600 text-white shadow-lg flex items-center justify-center gap-1.5 transition">
+        <i data-lucide="camera" class="w-4 h-4"></i>
+        กล้องมือถือ
+      </button>
+      <button id="btn-mode-gun" class="flex-1 py-2.5 px-3 rounded-xl text-xs font-bold text-slate-400 hover:text-white flex items-center justify-center gap-1.5 transition">
+        <i data-lucide="scan-barcode" class="w-4 h-4"></i>
+        ปืนสแกน / พิมพ์มือ
+      </button>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- MODE 1: MOBILE CAMERA SCANNER -->
+    <!-- ===================================================================== -->
+    <section id="panel-camera-mode" class="space-y-2.5">
+      <div class="relative overflow-hidden rounded-2xl border-2 border-emerald-500/80 bg-black aspect-[4/3] shadow-2xl">
+        <div id="fs-camera-reader" class="w-full h-full"></div>
+
+        <!-- Idle / Error Placeholder -->
+        <div id="fs-cam-placeholder" class="hidden absolute inset-0 bg-slate-950/90 flex items-center justify-center">
+          <div class="text-center text-slate-400 text-xs space-y-1">
+            <i data-lucide="camera" class="w-8 h-8 mx-auto text-slate-600"></i>
+            <div>กล้องพักอยู่ — กด "เปิดกล้อง" เพื่อเริ่มสแกน</div>
+          </div>
+        </div>
+
+        <!-- Targeting Reticle Overlay -->
+        <div class="absolute inset-0 pointer-events-none flex items-center justify-center p-5">
+          <div class="relative w-full h-36 rounded-2xl border-2 border-emerald-400/80 shadow-[0_0_0_9999px_rgba(2,6,23,0.45)]">
+            <!-- Corner Brackets -->
+            <span class="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-4 border-l-4 border-emerald-300 rounded-tl-xl"></span>
+            <span class="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-4 border-r-4 border-emerald-300 rounded-tr-xl"></span>
+            <span class="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-4 border-l-4 border-emerald-300 rounded-bl-xl"></span>
+            <span class="absolute -bottom-0.5 -right-0.5 w-6 h-6 border-b-4 border-r-4 border-emerald-300 rounded-br-xl"></span>
+            <!-- Animated Scan Laser -->
+            <div class="laser-line absolute left-3 right-3 h-0.5 bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_8px_#34d399]"></div>
+          </div>
+        </div>
+
+        <!-- Top Floating Controls inside Viewfinder -->
+        <div class="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-10">
+          <span id="fs-cam-engine-badge" class="px-2 py-1 rounded-lg bg-black/65 backdrop-blur text-[10px] font-bold text-emerald-300 border border-white/15">
+            ⚡ กำลังเตรียมกล้อง
+          </span>
+          <button id="btn-cam-torch" class="px-3 py-1.5 rounded-xl bg-black/60 backdrop-blur text-white border border-white/20 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition">
+            <i data-lucide="flashlight" class="w-4 h-4"></i>
+            ไฟฉาย
+          </button>
+        </div>
+
+        <!-- Smart Filter Skip Pill (non-intrusive) -->
+        <div id="fs-filter-skip-pill" class="hidden absolute bottom-2.5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/75 text-slate-300 text-[10px] font-mono border border-white/15 whitespace-nowrap max-w-[90%] truncate z-10">
+        </div>
+      </div>
+
+      <!-- Camera Controls & Auto-Capture Photo Toggle -->
+      <div class="flex items-center justify-between gap-2 bg-slate-900 p-2.5 rounded-2xl border border-slate-800">
+        <label class="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+          <input type="checkbox" id="toggle-auto-photo" class="w-4 h-4 accent-emerald-500 rounded shrink-0">
+          <div class="min-w-0">
+            <div class="text-xs font-bold text-white leading-tight truncate">📸 แคปรูปใบปะหน้าอัตโนมัติ</div>
+            <div class="text-[10px] text-slate-400 truncate">เก็บหลักฐานตอนยิง ไม่ต้องถ่ายลง LINE ซ้ำ</div>
+          </div>
+        </label>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="btn-quick-manual" class="p-2 rounded-xl bg-slate-800 text-slate-200 border border-slate-700" title="พิมพ์เลขด้วยมือ">
+            <i data-lucide="keyboard" class="w-4 h-4"></i>
+          </button>
+          <button id="btn-cam-power" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 text-slate-200 border border-slate-700 flex items-center gap-1.5">
+            <i data-lucide="camera-off" class="w-4 h-4"></i> พักกล้อง
+          </button>
+        </div>
+      </div>
+
+      <!-- Quick Manual Entry Bar (expandable inside Camera Mode) -->
+      <div id="quick-manual-bar" class="hidden bg-slate-900 p-2.5 rounded-2xl border border-slate-700 flex gap-2">
+        <input type="text" id="input-quick-manual" placeholder="พิมพ์หรือวางเลข Tracking..." class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-sm focus:outline-none focus:border-emerald-500">
+        <button id="btn-submit-quick-manual" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-black text-xs active:scale-95">ตรวจ</button>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- MODE 2: BLUETOOTH / USB-C OTG HID BARCODE GUN & MANUAL -->
+    <!-- ===================================================================== -->
+    <section id="panel-gun-mode" class="hidden space-y-2.5">
+      <div class="bg-slate-900 rounded-2xl p-4 border-2 border-sky-500/70 space-y-3 shadow-xl">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-sky-400 animate-ping"></span>
+            <span class="text-xs font-black text-sky-300">พร้อมรับสัญญาณปืนสแกน Bluetooth / OTG</span>
+          </div>
+          <span class="text-[10px] font-mono text-slate-400">Auto-Focus</span>
+        </div>
+
+        <div class="flex gap-2">
+          <input type="text" id="input-hid-gun" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false"
+            placeholder="ยิงบาร์โค้ดด้วยปืนสแกน หรือพิมพ์เลข..."
+            class="flex-1 px-3.5 py-3.5 rounded-xl bg-slate-950 border-2 border-slate-700 text-white font-mono text-base font-bold focus:outline-none focus:border-sky-400">
+          <button id="btn-submit-gun" class="px-5 py-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-black text-sm active:scale-95 transition">
+            ยิง
+          </button>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <button id="btn-toggle-softkb" class="flex-1 py-2 px-3 rounded-xl bg-slate-800 text-slate-200 border border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5">
+            <i data-lucide="keyboard" class="w-4 h-4"></i>
+            เปิดคีย์บอร์ดพิมพ์มือ
+          </button>
+        </div>
+        <div class="text-[11px] text-slate-400 leading-relaxed">
+          💡 โหมดปืนสแกนจะรับค่ายิง + กด Enter อัตโนมัติแม้ไม่ได้แตะช่องพิมพ์ และสามารถวางเลขหลายบรรทัดพร้อมกันได้
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- BOTTOM ACTIVITY STREAM (SCANS / BLACKLIST / BLOCKED LOG) -->
+    <!-- ===================================================================== -->
+    <section class="flex-1 bg-slate-900/70 rounded-2xl p-2.5 border border-slate-800 flex flex-col min-h-[200px]">
+      <div class="flex gap-1 bg-slate-950/70 p-1 rounded-xl mb-2.5">
+        <button data-tab="scans" class="fs-bottom-tab flex-1 py-2 text-xs font-bold rounded-lg bg-slate-700 text-white shadow">
+          สแกนล่าสุด
+        </button>
+        <button data-tab="blacklist" class="fs-bottom-tab flex-1 py-2 text-xs font-bold rounded-lg text-slate-400 hover:text-white">
+          Blacklist ยกเลิก
+        </button>
+        <button data-tab="blocked" class="fs-bottom-tab flex-1 py-2 text-xs font-bold rounded-lg text-slate-400 hover:text-white">
+          ที่ดักได้วันนี้
+        </button>
+      </div>
+      <div id="fs-bottom-list" class="space-y-1.5 overflow-y-auto max-h-64 pr-0.5">
+        <!-- Rendered dynamically -->
+      </div>
+    </section>
+  </main>
+
+  <!-- ========================================================================= -->
+  <!-- FULL-SCREEN 4-COLOR TRAFFIC LIGHT OVERLAY -->
+  <!-- ========================================================================= -->
+  <div id="traffic-overlay" class="hidden fixed inset-0 z-50 flex items-center justify-center p-5 transition-colors">
+    <div id="traffic-card" class="max-w-md w-full">
+      <!-- Populated dynamically for GREEN / RED / YELLOW / ORANGE -->
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- MODAL 1: 1-CLICK ADMIN IMPORT (TIKTOK CSV/XLSX & SHOPEE XLSX) -->
+  <!-- ========================================================================= -->
+  <div id="modal-fast-import" class="hidden fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+        <div class="flex items-center gap-2">
+          <div class="w-9 h-9 rounded-xl bg-indigo-600/20 text-indigo-300 border border-indigo-500/40 flex items-center justify-center">
+            <i data-lucide="file-spreadsheet" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h2 class="text-sm font-black text-white">นำเข้าออเดอร์ & Blacklist (1 คลิก)</h2>
+            <p class="text-[11px] text-slate-400">TikTok (CSV/XLSX) และ Shopee (XLSX) — เลือกหลายไฟล์พร้อมกันได้</p>
+          </div>
+        </div>
+        <button id="btn-close-import-modal" class="p-1.5 text-slate-400 hover:text-white rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="space-y-2 text-xs text-slate-300 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+        <div class="font-bold text-white">ระบบจะแยกข้อมูลให้อัตโนมัติเป็น 2 ก้อนบน Supabase:</div>
+        <div class="flex items-start gap-2">
+          <span class="text-emerald-400 font-bold">🟢</span>
+          <span><strong>รายการต้องจัดส่ง</strong> (ที่จะจัดส่ง / ที่ต้องจัดส่ง / จัดส่งแล้ว) → <code class="text-emerald-300">QC_PARCEL_DATA</code></span>
+        </div>
+        <div class="flex items-start gap-2">
+          <span class="text-red-400 font-bold">🔴</span>
+          <span><strong>Blacklist ยกเลิก</strong> (ยกเลิกแล้ว / Cancelled / ยังไม่ชำระ) → <code class="text-red-300">QC_PARCEL_BLACKLIST</code> ดักจับร้องไซเรนทันที!</span>
+        </div>
+      </div>
+
+      <label class="block w-full py-5 px-4 rounded-2xl border-2 border-dashed border-indigo-500/70 bg-indigo-950/30 hover:bg-indigo-950/50 text-center cursor-pointer transition active:scale-98">
+        <input type="file" id="input-import-files" accept=".xlsx,.xls,.csv" multiple class="hidden">
+        <i data-lucide="upload-cloud" class="w-9 h-9 mx-auto text-indigo-400 mb-1.5"></i>
+        <div class="text-sm font-black text-white">แตะเพื่อเลือกไฟล์ TikTok / Shopee</div>
+        <div class="text-[11px] text-indigo-300 mt-0.5">รองรับไฟล์ "คำสั่งซื้อทั้งหมด" (ใช้ raw: true กันวันที่เพี้ยน)</div>
+      </label>
+
+      <div id="import-result-box" class="hidden"></div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- MODAL 2: SETTINGS & OPERATOR INFO -->
+  <!-- ========================================================================= -->
+  <div id="modal-fast-settings" class="hidden fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+        <h2 class="text-sm font-black text-white flex items-center gap-2">
+          <i data-lucide="sliders" class="w-4 h-4 text-emerald-400"></i> ตั้งค่าจุดโหลด Fast Scan
+        </h2>
+        <button id="btn-close-settings" class="p-1.5 text-slate-400 hover:text-white rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <div>
+          <label class="block text-slate-400 font-bold mb-1">ชื่อจุดโหลด / พนักงานผู้สแกน</label>
+          <input type="text" id="input-scanner-name" value="จุดโหลด 1" class="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold focus:outline-none focus:border-emerald-500">
+        </div>
+
+        <label class="flex items-center justify-between p-3 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer">
+          <span class="font-bold text-slate-200">🗣️ เสียงพูดภาษาไทย (Web Speech API)</span>
+          <input type="checkbox" id="toggle-thai-voice" checked class="w-4 h-4 accent-emerald-500">
+        </label>
+
+        <label class="flex items-center justify-between p-3 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer">
+          <span class="font-bold text-slate-200">🔔 เสียงบี๊บ / ไซเรน (Web Audio API)</span>
+          <input type="checkbox" id="toggle-beep-sound" checked class="w-4 h-4 accent-emerald-500">
+        </label>
+
+        <div class="pt-2 border-t border-slate-800 flex gap-2">
+          <a href="index.html" class="flex-1 py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-center flex items-center justify-center gap-1.5">
+            <i data-lucide="layout-dashboard" class="w-4 h-4"></i> หน้า Dashboard คอมพิวเตอร์
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- MODAL 3: CAPTURED LABEL PHOTO VIEWER -->
+  <!-- ========================================================================= -->
+  <div id="modal-photo-viewer" class="hidden fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold text-white">📸 หลักฐานใบปะหน้าพัสดุ</span>
+        <button id="btn-close-photo-viewer" class="p-1 text-slate-400 hover:text-white"><i data-lucide="x" class="w-5 h-5"></i></button>
+      </div>
+      <div id="photo-viewer-status" class="text-center py-8 text-xs text-slate-400">กำลังโหลด...</div>
+      <img id="photo-viewer-img" src="" alt="Label Evidence" class="hidden w-full rounded-xl border border-slate-700">
+    </div>
+  </div>
+
+  <!-- FLOATING MINI TOAST -->
+  <div id="fs-mini-toast" class="hidden"></div>
+
+  <!-- CORE SCRIPTS -->
+  <script src="sync-service.js?v=4.0"></script>
+  <script src="fast-scan-audio.js?v=4.0"></script>
+  <script src="fast-scan-camera.js?v=4.0"></script>
+  <script src="fast-scan-import.js?v=4.0"></script>
+  <script src="fast-scan.js?v=4.0"></script>
+</body>
+</html>

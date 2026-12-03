@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <title>QueenCosy Fast Scan — Automated Verification Tests</title>
+  <script src="xlsx.full.min.js"></script>
+  <script src="sync-service.js"></script>
+  <script src="fast-scan-import.js"></script>
+  <script src="fast-scan.js"></script>
+  <style>
+    body { font-family: monospace; background: #020617; color: #f8fafc; padding: 24px; line-height: 1.6; }
+    .pass { color: #34d399; font-weight: bold; }
+    .fail { color: #f87171; font-weight: bold; }
+    .summary { margin-top: 20px; padding: 14px; border-radius: 10px; background: #0f172a; border: 1px solid #334155; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <h2>🧪 QueenCosy Fast Scan — Automated Test Suite</h2>
+  <div id="results"></div>
+  <div id="summary" class="summary"></div>
+
+  <script>
+    (function () {
+      const resultsEl = document.getElementById('results');
+      const summaryEl = document.getElementById('summary');
+      let passed = 0;
+      let failed = 0;
+
+      function assert(desc, cond) {
+        const div = document.createElement('div');
+        if (cond) {
+          passed++;
+          div.className = 'pass';
+          div.textContent = `[PASS] ${desc}`;
+        } else {
+          failed++;
+          div.className = 'fail';
+          div.textContent = `[FAIL] ${desc}`;
+        }
+        resultsEl.appendChild(div);
+      }
+
+      const Core = window.FastScanCore;
+      const Imp = window.FastScanImport;
+      const today = '2026-12-03';
+      const yesterday = '2026-12-02';
+
+      // =====================================================================
+      // 1. SMART TRACKING FILTER TESTS
+      // =====================================================================
+      assert('SmartFilter accepts BEST Express 6677...', Core.isValidTrackingCode('66771234567890').valid === true);
+      assert('SmartFilter accepts BEST Express 6685...', Core.isValidTrackingCode('66851234567890').valid === true);
+      assert('SmartFilter accepts Flash Express TH...', Core.isValidTrackingCode('TH01234567890A').valid === true);
+      assert('SmartFilter accepts Flash sub-box TH...1', Core.isValidTrackingCode('TH01234567890A1').valid === true);
+      assert('SmartFilter accepts Shopee Xpress SPXTH...', Core.isValidTrackingCode('SPXTH061234567890').valid === true);
+      assert('SmartFilter accepts J&T 12-digit waybill', Core.isValidTrackingCode('829123456789').valid === true);
+      assert('SmartFilter accepts KEX Express waybill', Core.isValidTrackingCode('KEX1234567890').valid === true);
+      assert('SmartFilter REJECTS 5-digit postal code (10110)', Core.isValidTrackingCode('10110').valid === false);
+      assert('SmartFilter REJECTS short sorting code (BKK-01)', Core.isValidTrackingCode('BKK-01').valid === false);
+      assert('SmartFilter REJECTS URL barcode', Core.isValidTrackingCode('https://shopee.co.th/track/123456789012').valid === false);
+      assert('SmartFilter REJECTS Thai mobile phone number', Core.isValidTrackingCode('0812345678').valid === false);
+
+      // =====================================================================
+      // 2. 4-COLOR TRAFFIC LIGHT + FLASH SUB-BOX + 7-DAY DUPLICATE TESTS
+      // =====================================================================
+      const orders7Days = [
+        { id: 'o1', shipDate: today, orderId: '261203ABCD1234', trackingId: 'SPXTH06999888777', cleanTracking: 'SPXTH06999888777', sku: 'Qs-LN3-Cream', qty: 1, carrier: 'SPX Express', platform: 'Shopee', isCancelled: false },
+        { id: 'o2', shipDate: today, orderId: '577123456789012345', trackingId: 'TH01234567890A', cleanTracking: 'TH01234567890A', sku: 'Qs-MN-L-Grey', qty: 2, carrier: 'Flash Express', platform: 'TikTok', isCancelled: false },
+        { id: 'o3', shipDate: yesterday, orderId: '261202CANCEL99', trackingId: 'TH99887766554B', cleanTracking: 'TH99887766554B', sku: 'Qs-RC-Brown', qty: 2, carrier: 'Flash Express', platform: 'Shopee', isCancelled: true, orderStatus: 'ยกเลิกแล้ว' }
+      ];
+      const scans7Days = [
+        { id: 's1', scanDate: yesterday, scanTime: '14:22:00', trackingId: '66771111222233', cleanTracking: '66771111222233', scanner: 'จุดโหลด 1', matchedSku: 'Qs-BS3' },
+        { id: 's2', scanDate: today, scanTime: '09:15:00', trackingId: '66850000111122', cleanTracking: '66850000111122', scanner: 'จุดโหลด 2', matchedSku: 'Qs-CU' }
+      ];
+      const blacklist = [
+        { trackingId: 'SPXTH06000CANCEL', cleanTracking: 'SPXTH06000CANCEL', orderId: '261203SHPCANC', sku: 'Qs-LN3-Navy', platform: 'Shopee', orderStatus: 'ยกเลิกแล้ว', cancelReason: 'ผู้ซื้อยกเลิก' }
+      ];
+
+      let idx = Core.buildIndexes(orders7Days, scans7Days, blacklist, today);
+
+      // GREEN: Direct match
+      const resGreen = Core.evaluateScan('SPXTH06999888777', idx, today);
+      assert('GREEN: Valid order matches PASS', resGreen.status === 'PASS' && resGreen.order.sku === 'Qs-LN3-Cream');
+
+      // GREEN: Flash sub-box TH...1 -> parent TH...
+      const resSub1 = Core.evaluateScan('TH01234567890A1', idx, today);
+      assert('GREEN: Flash sub-box TH...1 maps to parent TH... with badge กล่อง 1/2', resSub1.status === 'PASS' && resSub1.isSubBox === true && resSub1.parentTracking === 'TH01234567890A' && resSub1.subBoxLabel === 'กล่อง 1/2');
+
+      // Record sub-box 1, then scan sub-box 2 -> should STILL BE GREEN (กล่อง 2/2), NOT duplicate!
+      const recSub1 = Core.buildScanRecord(resSub1, { todayDate: today, scannerName: 'จุดโหลด 1' });
+      scans7Days.unshift(recSub1);
+      idx = Core.buildIndexes(orders7Days, scans7Days, blacklist, today);
+
+      const resSub2 = Core.evaluateScan('TH01234567890A2', idx, today);
+      assert('GREEN: Flash sub-box TH...2 after TH...1 is PASS (กล่อง 2/2), not duplicate', resSub2.status === 'PASS' && resSub2.subBoxLabel === 'กล่อง 2/2');
+
+      // YELLOW: Scanning TH...1 again MUST trigger DUPLICATE
+      const resSub1Dup = Core.evaluateScan('TH01234567890A1', idx, today);
+      assert('YELLOW: Scanning Flash sub-box TH...1 twice triggers DUPLICATE', resSub1Dup.status === 'DUPLICATE' && resSub1Dup.isCrossDay === false);
+
+      // RED: Direct Blacklist match
+      const resRed = Core.evaluateScan('SPXTH06000CANCEL', idx, today);
+      assert('RED: Cancelled Blacklist triggers CANCELLED alarm', resRed.status === 'CANCELLED' && resRed.platform === 'Shopee');
+
+      // RED: Flash sub-box whose PARENT is cancelled MUST trigger RED alarm!
+      const resRedSub = Core.evaluateScan('TH99887766554B1', idx, today);
+      assert('RED: Flash sub-box TH...1 of a cancelled parent triggers CANCELLED alarm', resRedSub.status === 'CANCELLED' && resRedSub.parentTracking === 'TH99887766554B');
+
+      // YELLOW: Cross-day duplicate (scanned yesterday)
+      const resCrossDup = Core.evaluateScan('66771111222233', idx, today);
+      assert('YELLOW: Cross-day 7-day duplicate detected with prevScan date/time', resCrossDup.status === 'DUPLICATE' && resCrossDup.isCrossDay === true && resCrossDup.prevScan.scanDate === yesterday);
+
+      // YELLOW: Same-day duplicate
+      const resSameDup = Core.evaluateScan('66850000111122', idx, today);
+      assert('YELLOW: Same-day duplicate detected', resSameDup.status === 'DUPLICATE' && resSameDup.isCrossDay === false);
+
+      // ORANGE: Valid tracking format but not in order list
+      const resOrange = Core.evaluateScan('66779999888877', idx, today);
+      assert('ORANGE: Unlisted valid tracking triggers NOT_FOUND', resOrange.status === 'NOT_FOUND' && resOrange.carrier === 'BEST Express');
+
+      // Off-system scan record schema compatibility check
+      const offRec = Core.buildScanRecord(resOrange, { todayDate: today, isOffSystem: true, hasEvidencePhoto: true, id: 'SCAN-FS-TEST-1' });
+      assert('Off-system scan record has compatible fields & matchResult', offRec.isOffSystem === true && offRec.matchResult === 'ส่งนอกระบบ (Fast Scan)' && offRec.hasEvidencePhoto === true && offRec.scanDate === today);
+
+      // =====================================================================
+      // 3. 1-CLICK IMPORT PARSER (DD/MM/YYYY RAW DATE + VALID vs BLACKLIST SPLIT)
+      // =====================================================================
+      assert('Raw date parser preserves DD/MM/YYYY (03/12/2026 -> 2026-12-03)', Imp.parseRawDate('03/12/2026 10:30') === '2026-12-03');
+      assert('Raw date parser converts Thai Buddhist Year (03/12/2569 -> 2026-12-03)', Imp.parseRawDate('03/12/2569') === '2026-12-03');
+
+      const mockShopeeRows = [
+        ['หมายเลขคำสั่งซื้อ', 'สถานะการสั่งซื้อ', 'หมายเลขติดตามพัสดุ', 'ตัวเลือกการจัดส่ง', 'เลขอ้างอิง SKU (SKU Reference No.)', 'จำนวน', 'วันที่คาดว่าจะทำการจัดส่งสินค้า'],
+        ['261203OK0001', 'ที่จะจัดส่ง', 'SPXTH06111222333', 'SPX Express', 'Qs-LN3-Cream', 1, '03/12/2026'],
+        ['261203OK0002', 'จัดส่งแล้ว', 'TH01234567899Z', 'Flash Express', 'Qs-MN-Grey', 2, '03/12/2026'],
+        ['261203CANC01', 'ยกเลิกแล้ว', 'SPXTH06999000111', 'SPX Express', 'Qs-RC-Brown', 1, '03/12/2026'],
+        ['261203UNPD01', 'ยังไม่ชำระ', '66775555444433', 'BEST Express', 'Qs-CU-Beige', 1, '03/12/2026']
+      ];
+      const parsedShopee = Imp.parseRowsToBuckets(mockShopeeRows, { filename: 'Shopee_Order.all.20261203.xlsx', targetDate: today });
+      assert('Shopee Import splits 2 Valid Orders & 2 Cancelled/Unpaid Blacklist', parsedShopee.validOrders.length === 2 && parsedShopee.cancelledOrders.length === 2 && parsedShopee.platform === 'Shopee');
+
+      const mockTikTokRows = [
+        ['Order ID', 'Order Status', 'Order Substatus', 'Tracking ID', 'Shipping Provider Name', 'Seller SKU', 'Quantity'],
+        ['Platform unique order ID.', 'Order status', 'Substatus', "The order's tracking number.", 'Provider', 'SKU', 'Qty'],
+        ['577000111222333444', 'To Ship', 'Awaiting Collection', '66851234567890', 'BEST Express', 'Qs-BS3-Navy', 1],
+        ['577000111222333999', 'Cancelled', 'Buyer Cancelled', '66859999888877', 'BEST Express', 'Qs-PL-White', 2]
+      ];
+      const parsedTikTok = Imp.parseRowsToBuckets(mockTikTokRows, { filename: 'TikTok_All_Orders.csv', targetDate: today });
+      assert('TikTok Import skips description row & splits 1 Valid + 1 Cancelled', parsedTikTok.validOrders.length === 1 && parsedTikTok.cancelledOrders.length === 1 && parsedTikTok.skippedRows === 1 && parsedTikTok.platform === 'TikTok');
+
+      // =====================================================================
+      // 4. SAFE MERGE COMPATIBILITY CHECK (SyncService)
+      // =====================================================================
+      const mergedScans = SyncService.mergeScansForDate(
+        [{ id: 's-cloud', scanDate: today, scanTime: '08:00:00', trackingId: '66770000000001', cleanTracking: '66770000000001' }],
+        [{ id: 's-mobile', scanDate: today, scanTime: '08:05:00', trackingId: '66770000000002', cleanTracking: '66770000000002' }]
+      );
+      assert('SafeMerge preserves both cloud & mobile scans without overwriting', mergedScans.length === 2);
+
+      const cancelledSet = new Set(['SPXTH06999000111']);
+      const mergedOrders = SyncService.mergeOrdersForDate(
+        [{ id: 'o-prev', shipDate: today, orderId: '261203CANC01', trackingId: 'SPXTH06999000111', cleanTracking: 'SPXTH06999000111', sku: 'Qs-RC-Brown', isCancelled: false }],
+        [],
+        cancelledSet
+      );
+      assert('SafeMerge propagates Cancelled Blacklist flag (isCancelled=true) to existing daily order', mergedOrders.length === 1 && mergedOrders[0].isCancelled === true);
+
+      summaryEl.innerHTML = failed === 0
+        ? `<span class="pass">✅ ALL ${passed}/${passed + failed} TESTS PASSED!</span>`
+        : `<span class="fail">❌ ${failed} FAILED, ${passed} PASSED</span>`;
+      window.__FASTSCAN_TEST_RESULT__ = { passed, failed };
+    })();
+  </script>
+</body>
+</html>

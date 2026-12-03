@@ -22,7 +22,33 @@ const SyncService = (function () {
   let onRemoteScanCallback = null;
   let onRemoteScansCallback = null;
   let onRemoteOrdersCallback = null;
+  let onRemoteBlacklistCallback = null;
   let onSyncStatusCallback = null;
+
+  function parseItemsJson(raw) {
+    if (!raw) return {};
+    if (typeof raw === 'string') {
+      try {
+        return JSON.parse(raw);
+      } catch (e) {
+        return {};
+      }
+    }
+    if (typeof raw === 'object') return raw;
+    return {};
+  }
+
+  function getThailandTodayString() {
+    const now = new Date(Date.now() + 7 * 3600 * 1000);
+    return now.toISOString().slice(0, 10);
+  }
+
+  function shiftDateString(dateStr, offsetDays) {
+    const base = dateStr || getThailandTodayString();
+    const parts = base.split('-').map(Number);
+    const dt = new Date(Date.UTC(parts[0], (parts[1] || 1) - 1, (parts[2] || 1) + offsetDays));
+    return dt.toISOString().slice(0, 10);
+  }
 
   function getConfig() {
     try {
@@ -45,6 +71,7 @@ const SyncService = (function () {
     onRemoteScanCallback = callbacks.onRemoteScan || null;
     onRemoteScansCallback = callbacks.onRemoteScans || null;
     onRemoteOrdersCallback = callbacks.onRemoteOrders || null;
+    onRemoteBlacklistCallback = callbacks.onRemoteBlacklist || null;
     onSyncStatusCallback = callbacks.onSyncStatus || null;
 
     // 1. Browser Tab-to-Tab BroadcastChannel
@@ -77,6 +104,9 @@ const SyncService = (function () {
           })
           .on('broadcast', { event: 'scans_update' }, (payload) => {
             handleIncomingMessage({ type: 'scans_update', data: payload.payload });
+          })
+          .on('broadcast', { event: 'blacklist_update' }, (payload) => {
+            handleIncomingMessage({ type: 'blacklist_update', data: payload.payload });
           })
           .on('broadcast', { event: 'request_state' }, () => {
             // When a peer asks for state, share both local orders AND scans
@@ -122,6 +152,10 @@ const SyncService = (function () {
     } else if (msg.type === 'orders_update' && msg.data) {
       if (typeof onRemoteOrdersCallback === 'function') {
         onRemoteOrdersCallback(msg.data);
+      }
+    } else if (msg.type === 'blacklist_update' && msg.data) {
+      if (typeof onRemoteBlacklistCallback === 'function') {
+        onRemoteBlacklistCallback(msg.data);
       }
     } else if (msg.type === 'request_state') {
       const orders = getLocalOrders();
@@ -173,6 +207,20 @@ const SyncService = (function () {
         type: 'broadcast',
         event: 'orders_update',
         payload: orders
+      });
+    }
+  }
+
+  // Broadcast cancelled blacklist updates to peers
+  function broadcastBlacklist(blacklist) {
+    if (localBc) {
+      localBc.postMessage({ type: 'blacklist_update', data: blacklist });
+    }
+    if (realtimeChannel) {
+      realtimeChannel.send({
+        type: 'broadcast',
+        event: 'blacklist_update',
+        payload: blacklist
       });
     }
   }
@@ -232,7 +280,7 @@ const SyncService = (function () {
       if (!res.ok) return null;
       const rows = await res.json();
       if (!rows || rows.length === 0) return null;
-      const parsed = JSON.parse(rows[0].items_json || '{}');
+      const parsed = parseItemsJson(rows[0].items_json);
       const rawOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
       const cleanOrders = deduplicateOrderArray(rawOrders);
       const rawScans = Array.isArray(parsed.scans) ? parsed.scans : [];
@@ -247,6 +295,330 @@ const SyncService = (function () {
     } catch (e) {
       console.warn('fetchCloudData error:', e);
       return null;
+    }
+  }
+
+  async function fetchRecentCloudData(days = 7, baseDate = null) {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return [];
+    const anchor = baseDate || getThailandTodayString();
+    const dates = [];
+    for (let i = 0; i < days; i++) {
+      dates.push(shiftDateString(anchor, -i));
+    }
+    const batchIds = dates.map((d) => 'QC_PARCEL_DATA_' + d);
+    try {
+      const inClause = batchIds.map((b) => encodeURIComponent(b)).join(',');
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=in.(${inClause})&order=batch_id.desc`, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+      return rows.map((r) => {
+        try {
+          const parsed = parseItemsJson(r.items_json);
+          const batchDate = parsed.date || r.batch_id.replace('QC_PARCEL_DATA_', '');
+          const rawOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
+          const cleanOrders = deduplicateOrderArray(rawOrders);
+          const rawScans = Array.isArray(parsed.scans) ? parsed.scans : [];
+          const cleanScans = rawScans.filter((s) => !s.scanDate || s.scanDate === batchDate);
+          return {
+            batchId: r.batch_id,
+            date: batchDate,
+            orders: cleanOrders,
+            scans: cleanScans,
+            updatedAt: parsed.updatedAt || r.updated_at,
+            updatedBy: parsed.updatedBy || r.imported_by
+          };
+        } catch (e) {
+          return null;
+        }
+      }).filter(Boolean);
+    } catch (e) {
+      console.warn('fetchRecentCloudData error:', e);
+      return [];
+    }
+  }
+
+  async function fetchCancelBlacklist() {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return [];
+    try {
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=eq.QC_PARCEL_BLACKLIST`, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+      const parsed = parseItemsJson(rows[0].items_json);
+      return Array.isArray(parsed.blacklist) ? parsed.blacklist : [];
+    } catch (e) {
+      console.warn('fetchCancelBlacklist error:', e);
+      return [];
+    }
+  }
+
+  function mergeBlacklistArrays(baseList, incomingList) {
+    const map = new Map();
+    const cutoffMs = Date.now() - 35 * 24 * 3600 * 1000; // Rolling 35 days
+    const ingest = (item) => {
+      if (!item) return;
+      const cleanTrk = String(item.cleanTracking || item.trackingId || '').replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g, '').toUpperCase();
+      const orderId = String(item.orderId || '').trim();
+      if (!cleanTrk && !orderId) return;
+      const key = cleanTrk ? `TRK:${cleanTrk}` : `ORD:${orderId}`;
+      const ts = item.updatedAt ? Date.parse(item.updatedAt) : Date.now();
+      if (!isNaN(ts) && ts < cutoffMs) return;
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          trackingId: item.trackingId || cleanTrk,
+          cleanTracking: cleanTrk,
+          orderId: orderId,
+          sku: item.sku || '',
+          qty: parseInt(item.qty, 10) || 1,
+          carrier: item.carrier || '',
+          platform: item.platform || '',
+          orderStatus: item.orderStatus || 'ยกเลิกแล้ว',
+          cancelReason: item.cancelReason || '',
+          shipDate: item.shipDate || '',
+          updatedAt: item.updatedAt || new Date().toISOString()
+        });
+      } else {
+        map.set(key, {
+          ...prev,
+          trackingId: item.trackingId || prev.trackingId,
+          cleanTracking: cleanTrk || prev.cleanTracking,
+          orderId: orderId || prev.orderId,
+          sku: item.sku || prev.sku,
+          qty: parseInt(item.qty, 10) || prev.qty || 1,
+          carrier: item.carrier || prev.carrier,
+          platform: item.platform || prev.platform,
+          orderStatus: item.orderStatus || prev.orderStatus,
+          cancelReason: item.cancelReason || prev.cancelReason,
+          shipDate: item.shipDate || prev.shipDate,
+          updatedAt: item.updatedAt || new Date().toISOString()
+        });
+      }
+    };
+    (baseList || []).forEach(ingest);
+    (incomingList || []).forEach(ingest);
+    const merged = Array.from(map.values());
+    merged.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return merged.slice(0, 5000);
+  }
+
+  async function pushCancelBlacklist(incomingBlacklist, updatedBy = 'แอดมิน') {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return { ok: false, blacklist: incomingBlacklist || [] };
+    try {
+      const existingCloud = await fetchCancelBlacklist();
+      const merged = mergeBlacklistArrays(existingCloud, incomingBlacklist || []);
+      const payload = {
+        batch_id: 'QC_PARCEL_BLACKLIST',
+        batch_name: 'Cancelled Orders Blacklist (Rolling 30d)',
+        source: 'DAILY_PARCEL_BLACKLIST',
+        status: 'COMPLETED',
+        total_skus: merged.length,
+        total_units: merged.length,
+        total_material_cost: 0,
+        imported_by: updatedBy,
+        items_json: JSON.stringify({
+          blacklist: merged,
+          updatedAt: new Date().toISOString(),
+          updatedBy: updatedBy
+        })
+      };
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?on_conflict=batch_id`, {
+        method: 'POST',
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify(payload)
+      });
+      const ok = res.ok || res.status === 201;
+      if (ok) {
+        broadcastBlacklist(merged);
+      }
+      return { ok, blacklist: merged };
+    } catch (e) {
+      console.warn('pushCancelBlacklist error:', e);
+      return { ok: false, blacklist: incomingBlacklist || [] };
+    }
+  }
+
+  function mergeOrdersForDate(cloudOrders, localOrders, cancelledTrackingSet) {
+    const map = new Map();
+    const put = (o, preferIncoming) => {
+      if (!o) return;
+      const cleanTrk = o.cleanTracking ? String(o.cleanTracking).trim() : (o.trackingId ? String(o.trackingId).replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g, '').toUpperCase() : '');
+      const sku = String(o.sku || '').trim();
+      const orderId = String(o.orderId || '').trim();
+      const shipDate = String(o.shipDate || '').trim();
+      const key = cleanTrk ? `${shipDate}|TRK:${cleanTrk}|${sku}` : `${shipDate}|ORD:${orderId}|${sku}`;
+      const normalized = { ...o, cleanTracking: cleanTrk };
+      if (cancelledTrackingSet && cleanTrk && cancelledTrackingSet.has(cleanTrk)) {
+        normalized.isCancelled = true;
+        if (!normalized.orderStatus) normalized.orderStatus = 'ยกเลิกแล้ว';
+      }
+      if (!map.has(key)) {
+        map.set(key, normalized);
+      } else {
+        const prev = map.get(key);
+        const merged = preferIncoming ? { ...prev, ...normalized } : { ...normalized, ...prev };
+        if (prev.isCancelled || normalized.isCancelled) merged.isCancelled = true;
+        if (!merged.carrier) merged.carrier = prev.carrier || normalized.carrier || '';
+        if (!merged.platform) merged.platform = prev.platform || normalized.platform || '';
+        map.set(key, merged);
+      }
+    };
+    (cloudOrders || []).forEach((o) => put(o, false));
+    (localOrders || []).forEach((o) => put(o, true));
+    return Array.from(map.values());
+  }
+
+  function mergeScansForDate(cloudScans, localScans) {
+    const byId = new Map();
+    const byTrk = new Map();
+    const result = [];
+    const ingest = (s) => {
+      if (!s) return;
+      const clean = s.cleanTracking ? String(s.cleanTracking).trim() : String(s.trackingId || '').replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g, '').toUpperCase();
+      const idKey = s.id || `${s.scanDate || ''}|${clean}|${s.scanTime || ''}`;
+      const trkKey = clean ? `${s.scanDate || ''}|${clean}` : '';
+      const existing = byId.get(idKey) || (trkKey ? byTrk.get(trkKey) : null);
+      if (existing) {
+        if (s.isPulledBack && !existing.isPulledBack) {
+          existing.isPulledBack = true;
+          existing.pulledBackAt = s.pulledBackAt || existing.pulledBackAt || '';
+          existing.pulledBackDate = s.pulledBackDate || existing.pulledBackDate || '';
+          existing.pulledBackBy = s.pulledBackBy || existing.pulledBackBy || '';
+          existing.pulledBackReason = s.pulledBackReason || existing.pulledBackReason || '';
+        }
+        if (s.hasEvidencePhoto && !existing.hasEvidencePhoto) {
+          existing.hasEvidencePhoto = true;
+          existing.evidenceImageId = s.evidenceImageId || s.id;
+        }
+        if (s.matchedOrderId && !existing.matchedOrderId) {
+          existing.matchedOrderId = s.matchedOrderId;
+          existing.matchedSku = s.matchedSku || existing.matchedSku;
+          existing.matchedQty = s.matchedQty || existing.matchedQty;
+          existing.matchedCarrier = s.matchedCarrier || existing.matchedCarrier;
+          existing.matchResult = s.matchResult || existing.matchResult;
+        }
+        return;
+      }
+      const copy = { ...s, cleanTracking: clean };
+      byId.set(idKey, copy);
+      if (trkKey) byTrk.set(trkKey, copy);
+      result.push(copy);
+    };
+    (localScans || []).forEach(ingest);
+    (cloudScans || []).forEach(ingest);
+    result.sort((a, b) => String(b.scanTime || '').localeCompare(String(a.scanTime || '')));
+    return result;
+  }
+
+  /**
+   * Safe Merge-Push: Reads latest QC_PARCEL_DATA_<date> from Supabase before upserting
+   * so mobile devices NEVER overwrite desktop orders or another phone's scans.
+   */
+  async function safeMergePushCloudData(date, localOrders = [], localScans = [], scannerName = 'Fast Scan', cancelledTrackingSet = null) {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return { ok: false, orders: localOrders, scans: localScans };
+    try {
+      const cloud = await fetchCloudData(date);
+      const dateLocalOrders = (localOrders || []).filter((o) => o && o.shipDate === date);
+      const dateLocalScans = (localScans || []).filter((s) => s && s.scanDate === date);
+
+      const mergedOrders = mergeOrdersForDate(cloud ? cloud.orders : [], dateLocalOrders, cancelledTrackingSet);
+      const mergedScans = mergeScansForDate(cloud ? cloud.scans : [], dateLocalScans);
+
+      const ok = await pushCloudData(date, mergedOrders, mergedScans, scannerName);
+      return { ok, orders: mergedOrders, scans: mergedScans };
+    } catch (e) {
+      console.warn('safeMergePushCloudData error:', e);
+      return { ok: false, orders: localOrders, scans: localScans };
+    }
+  }
+
+  /**
+   * Save compressed evidence photo to IndexedDB + isolated Supabase row QC_LABEL_IMG_<scanId>
+   * 100% compatible with parcel-label-tracker without bloating QC_PARCEL_DATA_<date>.
+   */
+  async function saveEvidenceImage(scanId, imageDataUrl, meta = {}) {
+    if (!scanId || !imageDataUrl) return false;
+    idbSet('img_' + scanId, imageDataUrl);
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return false;
+    try {
+      const payload = {
+        batch_id: `QC_LABEL_IMG_${scanId}`,
+        batch_name: `FastScan Label ${meta.trackingId || scanId} (${meta.scanDate || ''})`,
+        source: 'QC_LABEL_IMAGE',
+        status: 'COMPLETED',
+        total_skus: 1,
+        total_units: 1,
+        total_material_cost: 0,
+        items_json: {
+          scanId: scanId,
+          trackingId: meta.trackingId || '',
+          orderId: meta.orderId || '',
+          scanDate: meta.scanDate || '',
+          source: 'FAST_SCAN',
+          imageDataUrl: imageDataUrl
+        }
+      };
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?on_conflict=batch_id`, {
+        method: 'POST',
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates,return=minimal'
+        },
+        body: JSON.stringify(payload)
+      });
+      return res.ok || res.status === 201;
+    } catch (e) {
+      console.warn('saveEvidenceImage error:', e);
+      return false;
+    }
+  }
+
+  async function fetchEvidenceImage(scanId) {
+    if (!scanId) return '';
+    const cached = await idbGet('img_' + scanId);
+    if (cached) return cached;
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return '';
+    try {
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=eq.${encodeURIComponent('QC_LABEL_IMG_' + scanId)}&select=items_json`, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return '';
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return '';
+      const parsed = parseItemsJson(rows[0].items_json);
+      const url = parsed.imageDataUrl || '';
+      if (url) idbSet('img_' + scanId, url);
+      return url;
+    } catch (e) {
+      console.warn('fetchEvidenceImage error:', e);
+      return '';
     }
   }
 
@@ -266,7 +638,7 @@ const SyncService = (function () {
       if (!rows || rows.length === 0) return [];
       return rows.map((r) => {
         try {
-          const parsed = JSON.parse(r.items_json || '{}');
+          const parsed = parseItemsJson(r.items_json);
           const batchDate = parsed.date || r.batch_id.replace('QC_PARCEL_DATA_', '');
           const rawOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
           const cleanOrders = deduplicateOrderArray(rawOrders);
@@ -506,16 +878,32 @@ const SyncService = (function () {
     broadcastScan,
     broadcastScans,
     broadcastOrders,
+    broadcastBlacklist,
     requestPeerState,
     fetchCloudData,
+    fetchRecentCloudData,
     fetchMonthlyCloudData,
+    fetchCancelBlacklist,
+    pushCancelBlacklist,
     pushCloudData,
+    safeMergePushCloudData,
+    saveEvidenceImage,
+    fetchEvidenceImage,
+    mergeBlacklistArrays,
+    mergeOrdersForDate,
+    mergeScansForDate,
     deduplicateOrderArray,
+    parseItemsJson,
+    getThailandTodayString,
+    shiftDateString,
     idbGet,
     idbSet
   };
 })();
 
+if (typeof window !== 'undefined') {
+  window.SyncService = SyncService;
+}
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { SyncService };
 }

@@ -3901,8 +3901,10 @@
 
     qrContainer.innerHTML = '';
 
-    // Generate URL with mobile hash
-    const url = window.location.href.split('#')[0] + '#scanner';
+    // Generate URL pointing directly to QueenCosy Fast Scan PWA
+    const baseUrl = window.location.href.split('#')[0].split('?')[0].replace(/index\.html$/i, '');
+    const normalizedBase = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
+    const url = normalizedBase + 'fast-scan.html';
     if (urlText) urlText.innerText = url;
 
     if (typeof window.QRCode !== 'undefined') {
