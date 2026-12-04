@@ -80,6 +80,9 @@
         <button id="fs-sync-badge" title="แตะเพื่อซิงค์ข้อมูลล่าสุดจาก Cloud" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-pointer">
           <span class="w-2 h-2 rounded-full bg-emerald-400"></span> Cloud Online
         </button>
+        <button id="btn-open-admin-pair" title="จับคู่ใบแยกชิ้น BEST/Shopee (เฉพาะแอดมิน)" class="p-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 active:scale-95 transition">
+          <i data-lucide="link-2" class="w-4 h-4"></i>
+        </button>
         <button id="btn-open-import-modal" title="นำเข้าไฟล์ออเดอร์ & Blacklist 1 คลิก" class="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow active:scale-95 transition">
           <i data-lucide="file-up" class="w-4 h-4"></i>
         </button>
@@ -363,14 +366,86 @@
     </div>
   </div>
 
+  <!-- ========================================================================= -->
+  <!-- MODAL 4: ADMIN PAIR-LOCK (ANTI-FRAUD SPLIT-PARCEL PAIRING) -->
+  <!-- ========================================================================= -->
+  <div id="modal-admin-pair" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3 overflow-y-auto">
+    <div class="bg-slate-900 border border-amber-500/50 rounded-3xl max-w-md w-full p-5 space-y-4 shadow-2xl my-auto">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+        <div class="flex items-center gap-2">
+          <div class="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center justify-center">
+            <i data-lucide="shield-check" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h2 class="text-sm font-black text-white">จับคู่ใบแยกชิ้น (Admin Pair-Lock)</h2>
+            <p class="text-[11px] text-amber-300">ล็อกกันทุจริต: ยิงใบเดิม Shopee → ยิงใบใหม่ BEST 1/2, 2/2</p>
+          </div>
+        </div>
+        <button id="btn-close-admin-pair" class="p-1.5 text-slate-400 hover:text-white rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- PIN Gate -->
+      <div id="admin-pair-pin-gate" class="space-y-3 py-2">
+        <div class="text-xs text-slate-300 bg-slate-950 p-3 rounded-xl border border-slate-800">
+          🔒 โหมดนี้สงวนไว้สำหรับ <strong>แอดมิน / หัวหน้าแพ็ค</strong> เท่านั้น เพื่อป้องกันการผูกเลขพัสดุแยกชิ้นเองที่จุดโหลด
+        </div>
+        <div class="flex gap-2">
+          <input type="password" inputmode="numeric" id="input-admin-pair-pin" placeholder="ใส่รหัส PIN แอดมิน..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-base tracking-widest focus:outline-none focus:border-amber-400">
+          <button id="btn-unlock-admin-pair" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs active:scale-95">ปลดล็อก</button>
+        </div>
+        <div id="admin-pair-pin-err" class="hidden text-xs text-red-400 font-bold"></div>
+      </div>
+
+      <!-- Unlocked Admin Pairing Workspace -->
+      <div id="admin-pair-workspace" class="hidden space-y-3">
+        <div class="space-y-1.5">
+          <label class="block text-xs font-bold text-amber-300">ขั้นที่ 1: สแกนเลขพัสดุเดิม (ใบปะหน้า Shopee / TikTok)</label>
+          <input type="text" id="input-pair-parent" placeholder="ยิงหรือพิมพ์เลขเดิม เช่น 66857237834109" class="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-sm focus:outline-none focus:border-amber-400">
+          <div id="pair-parent-info"></div>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block text-xs font-bold text-emerald-300">ขั้นที่ 2: สแกนใบแยกชิ้นใหม่ทั้งหมด (เช่น 330...001 แล้วตามด้วย 330...002)</label>
+          <div class="flex gap-2">
+            <input type="text" id="input-pair-child" placeholder="ยิงบาร์โค้ดใบแยกชิ้นทีละใบ..." class="flex-1 px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono text-sm focus:outline-none focus:border-emerald-400">
+            <button id="btn-pair-add-child" class="px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-black text-xs active:scale-95">เพิ่ม</button>
+          </div>
+          <div id="pair-children-list" class="space-y-1.5 max-h-28 overflow-y-auto"></div>
+        </div>
+
+        <div class="space-y-1">
+          <label class="block w-full py-2.5 px-3 rounded-xl border border-dashed border-sky-500/60 bg-sky-950/30 text-center text-xs font-bold text-sky-300 cursor-pointer">
+            <input type="file" id="input-pair-photo" accept="image/*" capture="environment" class="hidden">
+            📸 ถ่ายรูปใบแยกชิ้นเก็บหลักฐาน (ให้เห็นบรรทัด "หมายเหตุ")
+          </label>
+          <div id="pair-photo-status" class="text-[10px] text-slate-400 text-center">ยังไม่ได้แนบรูป (แนะนำให้ถ่ายให้เห็นบรรทัด "หมายเหตุ")</div>
+        </div>
+
+        <div id="pair-msg-box" class="hidden"></div>
+
+        <button id="btn-pair-save" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-emerald-500 text-slate-950 font-black text-sm shadow-xl active:scale-95 transition">
+          🔒 ยืนยันบันทึกการจับคู่ & ล็อกใบเดิม
+        </button>
+
+        <div class="pt-2 border-t border-slate-800 space-y-1.5">
+          <div class="text-xs font-bold text-slate-400">รายการที่จับคู่แล้วล่าสุด (Audit Log)</div>
+          <div id="pair-existing-list" class="space-y-1.5 max-h-40 overflow-y-auto"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- FLOATING MINI TOAST -->
   <div id="fs-mini-toast" class="hidden"></div>
 
   <!-- CORE SCRIPTS -->
-  <script src="sync-service.js?v=4.0"></script>
-  <script src="fast-scan-audio.js?v=4.0"></script>
-  <script src="fast-scan-camera.js?v=4.0"></script>
-  <script src="fast-scan-import.js?v=4.0"></script>
-  <script src="fast-scan.js?v=4.0"></script>
+  <script src="split-pairing-service.js?v=4.2"></script>
+  <script src="sync-service.js?v=4.2"></script>
+  <script src="fast-scan-audio.js?v=4.2"></script>
+  <script src="fast-scan-camera.js?v=4.2"></script>
+  <script src="fast-scan-import.js?v=4.2"></script>
+  <script src="fast-scan.js?v=4.2"></script>
 </body>
 </html>

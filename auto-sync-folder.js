@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const XLSX = require('./vendor/xlsx.full.min.js');
 const { SyncService } = require('./sync-service.js');
+const SplitPairingService = require('./split-pairing-service.js');
 
 const DEFAULT_BASE_DIR = 'd:\\Furniture project\\lazada,shopee,tiktok\\tiktok Queencosy\\ของส่งแต่ละวัน';
 
@@ -427,12 +428,31 @@ function mergeAndDeduplicateOrders(baseOrders, incomingOrders, targetDate) {
   return { orders: resultOrders, added, updatedTracking };
 }
 
-function reconcileScansWithOrders(scans, orders, targetDate) {
+function reconcileScansWithOrders(scans, orders, targetDate, pairingLookup = null) {
   let matchedCount = 0;
+  const orderTrkSet = new Set(orders.map((o) => o && o.cleanTracking).filter(Boolean));
   scans.forEach((scan) => {
     const clean = scan.cleanTracking || normalizeTracking(scan.trackingId);
     if (!clean) return;
-    const matched = orders.find((o) => o.cleanTracking === clean || o.orderId === scan.trackingId);
+    let matched = orders.find((o) => o.cleanTracking === clean || o.orderId === scan.trackingId);
+    if (!matched && pairingLookup && pairingLookup.childToPairing.has(clean)) {
+      const p = pairingLookup.childToPairing.get(clean);
+      matched = orders.find((o) => o.cleanTracking === p.parentTracking);
+      if (matched) {
+        scan.parentTracking = p.parentTracking;
+        scan.subBoxLabel = `กล่อง ${p.boxIndex}/${p.totalBoxes} (แอดมินจับคู่แล้ว)`;
+      }
+    }
+    if (!matched) {
+      const fl = SplitPairingService.resolveFlashSubBoxCandidate(scan.trackingId || clean, (cand) => orderTrkSet.has(cand));
+      if (fl) {
+        matched = orders.find((o) => o.cleanTracking === fl.parentTracking);
+        if (matched) {
+          scan.parentTracking = fl.parentTracking;
+          scan.subBoxLabel = `กล่อง ${fl.boxIndex}`;
+        }
+      }
+    }
     if (matched) {
       scan.matchedOrderId = matched.orderId;
       scan.matchedSku = matched.sku;
@@ -445,7 +465,7 @@ function reconcileScansWithOrders(scans, orders, targetDate) {
   return matchedCount;
 }
 
-async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, monthScanMap = null) {
+async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, monthScanMap = null, pairingLookup = null) {
   if (!fs.existsSync(dayFolderPath) || !fs.statSync(dayFolderPath).isDirectory()) return null;
 
   const files = fs.readdirSync(dayFolderPath).filter((f) => /\.(xlsx|xls|csv)$/i.test(f) && !f.startsWith('~$'));
@@ -504,8 +524,8 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, m
     }
   });
 
-  // Reconcile existing scans with the clean orders
-  reconcileScansWithOrders(existingScans, finalOrders, targetDate);
+  // Reconcile existing scans with the clean orders (including Admin split pairings & Flash sub-boxes)
+  reconcileScansWithOrders(existingScans, finalOrders, targetDate, pairingLookup);
 
   // Push to Supabase Cloud
   const ok = await SyncService.pushCloudData(targetDate, finalOrders, existingScans, 'Folder Auto-Sync');
@@ -535,20 +555,45 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
   console.log(`📂 กำลังซิงค์โฟลเดอร์เดือน: ${monthFolderName} (${yearMonth})`);
   console.log(`=============================================================`);
 
-  // Pre-fetch all scans of this month AND next month to cross-match orders scanned on next day / cross-month truck load
+  // Pre-fetch all scans of this month AND next month + Admin Split Pairings to cross-match orders scanned on next day / cross-month / split-parcel
   const monthScanMap = new Map();
+  let pairingLookup = { childToPairing: new Map(), parentToPairing: new Map() };
   try {
     const [yr, mo] = yearMonth.split('-').map(Number);
     const nextDateObj = new Date(yr, mo, 1); // JS month is 0-indexed, so mo = next month
     const nextYearMonth = `${nextDateObj.getFullYear()}-${String(nextDateObj.getMonth() + 1).padStart(2, '0')}`;
-    const [monthlyBatches, nextMonthBatches] = await Promise.all([
+    const [monthlyBatches, nextMonthBatches, pairData] = await Promise.all([
       SyncService.fetchMonthlyCloudData(yearMonth),
-      SyncService.fetchMonthlyCloudData(nextYearMonth).catch(() => [])
+      SyncService.fetchMonthlyCloudData(nextYearMonth).catch(() => []),
+      SyncService.fetchSplitPairings().catch(() => ({ pairings: [] }))
     ]);
+    pairingLookup = SplitPairingService.buildPairingLookup((pairData && pairData.pairings) || []);
+
+    const pairedScannedByParent = new Map();
     [...monthlyBatches, ...nextMonthBatches].forEach((b) => {
       (b.scans || []).forEach((s) => {
-        if (s.cleanTracking && !monthScanMap.has(s.cleanTracking)) {
-          monthScanMap.set(s.cleanTracking, { scanDate: s.scanDate || b.date, scanTime: s.scanTime || '' });
+        if (!s || s.isPulledBack || s.isBlocked) return;
+        const rawTrk = String(s.trackingId || '').trim();
+        const clean = SplitPairingService.normalizeTracking(s.cleanTracking || rawTrk);
+        if (!clean) return;
+        const scanInfo = { scanDate: s.scanDate || b.date, scanTime: s.scanTime || '' };
+        if (!monthScanMap.has(clean)) monthScanMap.set(clean, scanInfo);
+
+        // 1. Admin Split-Parcel Pairing (mark parent dispatched only when ALL paired child boxes are scanned)
+        const paired = pairingLookup.childToPairing.get(clean);
+        if (paired) {
+          if (!pairedScannedByParent.has(paired.parentTracking)) pairedScannedByParent.set(paired.parentTracking, new Set());
+          pairedScannedByParent.get(paired.parentTracking).add(clean);
+          const pInfo = pairingLookup.parentToPairing.get(paired.parentTracking);
+          if (pInfo && pInfo.childTrackings.every((ch) => pairedScannedByParent.get(paired.parentTracking).has(ch))) {
+            if (!monthScanMap.has(paired.parentTracking)) monthScanMap.set(paired.parentTracking, scanInfo);
+          }
+        }
+
+        // 2. Flash Express explicit sub-box suffix (e.g. tH63039CEPV61d-1 / tH63039CEPV61d-2 -> TH63039CEPV61D)
+        const fl = SplitPairingService.resolveFlashSubBoxCandidate(rawTrk, null);
+        if (fl && fl.parentTracking && !monthScanMap.has(fl.parentTracking)) {
+          monthScanMap.set(fl.parentTracking, scanInfo);
         }
       });
     });
@@ -563,7 +608,7 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
 
     const targetDate = `${yearMonth}-${String(dayNum).padStart(2, '0')}`;
     const dayPath = path.join(monthPath, entry);
-    const res = await syncDayFolder(dayPath, targetDate, replaceBloated, monthScanMap);
+    const res = await syncDayFolder(dayPath, targetDate, replaceBloated, monthScanMap, pairingLookup);
     if (res) {
       results.push(res);
       console.log(`✅ วันที่ ${res.date} (${res.filesCount} ไฟล์): นำเข้าสำเร็จ ${res.finalOrdersCount} ออเดอร์ (จับคู่สแกนแล้ว: ${res.dispatchedOrdersCount}/${res.finalOrdersCount} กล่อง)`);

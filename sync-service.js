@@ -23,6 +23,7 @@ const SyncService = (function () {
   let onRemoteScansCallback = null;
   let onRemoteOrdersCallback = null;
   let onRemoteBlacklistCallback = null;
+  let onRemotePairingsCallback = null;
   let onSyncStatusCallback = null;
 
   function parseItemsJson(raw) {
@@ -72,6 +73,7 @@ const SyncService = (function () {
     onRemoteScansCallback = callbacks.onRemoteScans || null;
     onRemoteOrdersCallback = callbacks.onRemoteOrders || null;
     onRemoteBlacklistCallback = callbacks.onRemoteBlacklist || null;
+    onRemotePairingsCallback = callbacks.onRemotePairings || null;
     onSyncStatusCallback = callbacks.onSyncStatus || null;
 
     // 1. Browser Tab-to-Tab BroadcastChannel
@@ -107,6 +109,9 @@ const SyncService = (function () {
           })
           .on('broadcast', { event: 'blacklist_update' }, (payload) => {
             handleIncomingMessage({ type: 'blacklist_update', data: payload.payload });
+          })
+          .on('broadcast', { event: 'pairings_update' }, (payload) => {
+            handleIncomingMessage({ type: 'pairings_update', data: payload.payload });
           })
           .on('broadcast', { event: 'request_state' }, () => {
             // When a peer asks for state, share both local orders AND scans
@@ -156,6 +161,10 @@ const SyncService = (function () {
     } else if (msg.type === 'blacklist_update' && msg.data) {
       if (typeof onRemoteBlacklistCallback === 'function') {
         onRemoteBlacklistCallback(msg.data);
+      }
+    } else if (msg.type === 'pairings_update' && msg.data) {
+      if (typeof onRemotePairingsCallback === 'function') {
+        onRemotePairingsCallback(msg.data);
       }
     } else if (msg.type === 'request_state') {
       const orders = getLocalOrders();
@@ -221,6 +230,20 @@ const SyncService = (function () {
         type: 'broadcast',
         event: 'blacklist_update',
         payload: blacklist
+      });
+    }
+  }
+
+  // Broadcast Admin split-parcel pairings to all devices immediately
+  function broadcastPairings(pairings) {
+    if (localBc) {
+      localBc.postMessage({ type: 'pairings_update', data: pairings });
+    }
+    if (realtimeChannel) {
+      realtimeChannel.send({
+        type: 'broadcast',
+        event: 'pairings_update',
+        payload: pairings
       });
     }
   }
@@ -454,6 +477,118 @@ const SyncService = (function () {
     } catch (e) {
       console.warn('pushCancelBlacklist error:', e);
       return { ok: false, blacklist: incomingBlacklist || [] };
+    }
+  }
+
+  const STORAGE_PAIRINGS_KEY = 'qc_daily_parcel_split_pairings_v1';
+
+  function getLocalPairings() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PAIRINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return { pairings: parsed, adminPin: '1973' };
+        if (parsed && Array.isArray(parsed.pairings)) return parsed;
+      }
+    } catch (e) {}
+    return { pairings: [], adminPin: '1973' };
+  }
+
+  function saveLocalPairings(pairings, adminPin = '1973') {
+    const data = { pairings: Array.isArray(pairings) ? pairings : [], adminPin: adminPin || '1973' };
+    try {
+      localStorage.setItem(STORAGE_PAIRINGS_KEY, JSON.stringify(data));
+    } catch (e) {}
+    idbSet('split_pairings', data);
+  }
+
+  async function fetchSplitPairings() {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return getLocalPairings();
+    try {
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=eq.QC_SPLIT_PAIRINGS`, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return getLocalPairings();
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return getLocalPairings();
+      const parsed = parseItemsJson(rows[0].items_json);
+      const pairings = Array.isArray(parsed.pairings) ? parsed.pairings : [];
+      const adminPin = parsed.adminPin || '1973';
+      saveLocalPairings(pairings, adminPin);
+      return { pairings, adminPin, updatedAt: parsed.updatedAt || rows[0].updated_at };
+    } catch (e) {
+      console.warn('fetchSplitPairings error:', e);
+      return getLocalPairings();
+    }
+  }
+
+  async function pushSplitPairings(incomingPairings, options = {}) {
+    const cfg = getConfig();
+    const updatedBy = options.updatedBy || 'แอดมิน';
+    const replaceMode = Boolean(options.replace);
+    const localData = getLocalPairings();
+    const targetPin = options.adminPin || localData.adminPin || '1973';
+
+    const mergeFn = (base, inc) => {
+      if (replaceMode) return Array.isArray(inc) ? inc : [];
+      if (typeof SplitPairingService !== 'undefined' && SplitPairingService.mergePairings) {
+        return SplitPairingService.mergePairings(base, inc);
+      }
+      const map = new Map();
+      (base || []).forEach((p) => { if (p && p.parentTracking) map.set(p.parentTracking, p); });
+      (inc || []).forEach((p) => { if (p && p.parentTracking) map.set(p.parentTracking, p); });
+      return Array.from(map.values());
+    };
+
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) {
+      const merged = mergeFn(localData.pairings, incomingPairings);
+      saveLocalPairings(merged, targetPin);
+      return { ok: false, pairings: merged, adminPin: targetPin };
+    }
+
+    try {
+      const cloud = await fetchSplitPairings();
+      const merged = mergeFn(cloud.pairings || [], incomingPairings || []);
+      const finalPin = options.adminPin || cloud.adminPin || targetPin || '1973';
+      const payload = {
+        batch_id: 'QC_SPLIT_PAIRINGS',
+        batch_name: 'Admin Split-Parcel Pairings (Anti-Fraud Pair-Lock)',
+        source: 'DAILY_PARCEL_SPLIT_PAIRINGS',
+        status: 'COMPLETED',
+        total_skus: merged.length,
+        total_units: merged.reduce((s, p) => s + ((p.childTrackings || []).length), 0),
+        total_material_cost: 0,
+        imported_by: updatedBy,
+        items_json: JSON.stringify({
+          pairings: merged,
+          adminPin: finalPin,
+          updatedAt: new Date().toISOString(),
+          updatedBy: updatedBy
+        })
+      };
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?on_conflict=batch_id`, {
+        method: 'POST',
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify(payload)
+      });
+      const ok = res.ok || res.status === 201;
+      saveLocalPairings(merged, finalPin);
+      if (ok) {
+        broadcastPairings(merged);
+      }
+      return { ok, pairings: merged, adminPin: finalPin };
+    } catch (e) {
+      console.warn('pushSplitPairings error:', e);
+      return { ok: false, pairings: incomingPairings || [], adminPin: targetPin };
     }
   }
 
@@ -879,12 +1014,17 @@ const SyncService = (function () {
     broadcastScans,
     broadcastOrders,
     broadcastBlacklist,
+    broadcastPairings,
     requestPeerState,
     fetchCloudData,
     fetchRecentCloudData,
     fetchMonthlyCloudData,
     fetchCancelBlacklist,
     pushCancelBlacklist,
+    getLocalPairings,
+    saveLocalPairings,
+    fetchSplitPairings,
+    pushSplitPairings,
     pushCloudData,
     safeMergePushCloudData,
     saveEvidenceImage,

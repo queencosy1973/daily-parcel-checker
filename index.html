@@ -128,6 +128,10 @@
           <i data-lucide="smartphone" class="w-3.5 h-3.5"></i>
           <span>Fast Scan</span>
         </a>
+        <button id="btn-open-desktop-pair" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-lg bg-amber-50 border border-amber-300 text-amber-800 hover:bg-amber-100 transition shadow-2xs" title="จับคู่ใบแยกชิ้น BEST/Shopee (ล็อกด้วย PIN แอดมินกันทุจริต)">
+          <i data-lucide="link-2" class="w-3.5 h-3.5 text-amber-600"></i>
+          <span class="hidden sm:inline">จับคู่ใบแยกชิ้น</span>
+        </button>
         <button id="btn-open-mobile-qr" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100 transition shadow-2xs">
           <i data-lucide="qr-code" class="w-3.5 h-3.5"></i>
           <span class="hidden sm:inline">เชื่อมต่อ</span>มือถือ
@@ -951,7 +955,72 @@
     </div>
   </div>
 
+  <!-- ========================================================================= -->
+  <!-- MODAL 4: ADMIN PAIR-LOCK (DESKTOP SPLIT-PARCEL PAIRING) -->
+  <!-- ========================================================================= -->
+  <div id="modal-desktop-pair" class="hidden fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl space-y-4 border border-amber-200 my-auto">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
+            <i data-lucide="shield-check" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 class="text-sm font-bold text-slate-900">จับคู่ใบแยกชิ้น BEST/Shopee (Admin Pair-Lock)</h3>
+            <p class="text-[11px] text-slate-500">ล็อกกันทุจริต: ยิงใบเดิม Shopee → ยิงใบใหม่ 1/2, 2/2 (ซิงค์ไปมือถือจุดโหลดทันที)</p>
+          </div>
+        </div>
+        <button id="btn-close-desktop-pair" class="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div id="desktop-pair-pin-gate" class="space-y-3">
+        <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+          🔒 กรุณาใส่รหัส <strong>PIN แอดมิน</strong> เพื่อเปิดใช้งานโหมดจับคู่ใบแยกชิ้นและล็อกใบเดิม
+        </div>
+        <div class="flex gap-2">
+          <input type="password" id="input-desktop-pair-pin" placeholder="ใส่รหัส PIN แอดมิน..." class="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm focus:outline-none focus:border-amber-500">
+          <button id="btn-unlock-desktop-pair" class="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs">ปลดล็อก</button>
+        </div>
+        <div id="desktop-pair-pin-err" class="hidden text-xs text-rose-600 font-bold"></div>
+      </div>
+
+      <div id="desktop-pair-workspace" class="hidden space-y-3.5 text-xs">
+        <div class="space-y-1.5">
+          <label class="block font-bold text-slate-800">ขั้นที่ 1: ยิงบาร์โค้ดใบเดิม Shopee / TikTok (เช่น 66857237834109)</label>
+          <input type="text" id="input-desktop-pair-parent" placeholder="ยิงหรือพิมพ์เลข Tracking เดิมแล้วกด Enter..." class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm focus:outline-none focus:border-emerald-500">
+          <div id="desktop-pair-parent-info"></div>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block font-bold text-slate-800">ขั้นที่ 2: ยิงบาร์โค้ดใบแยกชิ้นใหม่ทั้งหมด (เช่น 330101962451001 และ 330101942451002)</label>
+          <div class="flex gap-2">
+            <input type="text" id="input-desktop-pair-child" placeholder="ยิงใบแยกชิ้นทีละใบแล้วกด Enter..." class="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm focus:outline-none focus:border-emerald-500">
+            <button id="btn-desktop-pair-add-child" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">เพิ่ม</button>
+          </div>
+          <div id="desktop-pair-children-list" class="space-y-1.5 max-h-28 overflow-y-auto"></div>
+        </div>
+
+        <div id="desktop-pair-msg" class="hidden"></div>
+
+        <button id="btn-desktop-pair-save" class="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow transition">
+          🔒 ยืนยันจับคู่ & ล็อกใบเดิมห้ามยิงซ้ำ
+        </button>
+
+        <div class="pt-3 border-t border-slate-100 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-slate-700">รายการจับคู่ใบแยกชิ้นในระบบ (Audit Log)</span>
+            <span id="desktop-pair-count" class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-mono font-bold text-[11px]">0 ชุด</span>
+          </div>
+          <div id="desktop-pair-existing-list" class="space-y-1.5 max-h-44 overflow-y-auto"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Core Scripts -->
+  <script src="split-pairing-service.js?v=4.2"></script>
   <script src="audio-feedback.js?v=4.2"></script>
   <script src="camera-scanner.js?v=4.2"></script>
   <script src="sync-service.js?v=4.2"></script>

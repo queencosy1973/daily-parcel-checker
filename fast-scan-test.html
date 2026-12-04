@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <title>QueenCosy Fast Scan — Automated Verification Tests</title>
   <script src="xlsx.full.min.js"></script>
+  <script src="split-pairing-service.js"></script>
   <script src="sync-service.js"></script>
   <script src="fast-scan-import.js"></script>
   <script src="fast-scan.js"></script>
@@ -163,6 +164,74 @@
         cancelledSet
       );
       assert('SafeMerge propagates Cancelled Blacklist flag (isCancelled=true) to existing daily order', mergedOrders.length === 1 && mergedOrders[0].isCancelled === true);
+
+      // =====================================================================
+      // 5. ANTI-FRAUD ADMIN SPLIT-PARCEL PAIR-LOCK TESTS (BEST 330... + FLASH -1/-2)
+      // =====================================================================
+      const PairSvc = window.SplitPairingService;
+      const shopeeParentOrder = [{ id: 'o-best-2', shipDate: today, orderId: '261107N1UNWQQ1', trackingId: '66857237834109', cleanTracking: '66857237834109', sku: 'Qs-MODINO-L', qty: 2, carrier: 'BEST Express', platform: 'Shopee', isCancelled: false }];
+
+      const validPairCheck = PairSvc.validatePairing({
+        parentTracking: '66857237834109',
+        childTrackings: ['330101962451001', '330101942451002'],
+        matchingOrders: shopeeParentOrder,
+        existingPairings: [],
+        isParentCancelled: false
+      });
+      assert('Anti-Fraud PairLock ACCEPTS valid same-group BEST 330...001/002 (group 330101:2451)', validPairCheck.ok === true && validPairCheck.groupSignature === '330101:2451');
+
+      const fraudDiffGroup = PairSvc.validatePairing({
+        parentTracking: '66857237834109',
+        childTrackings: ['330101962451001', '330101991526002'],
+        matchingOrders: shopeeParentOrder,
+        existingPairings: [],
+        isParentCancelled: false
+      });
+      assert('Anti-Fraud PairLock REJECTS mismatched BEST waybill groups (2451 vs 1526)', fraudDiffGroup.ok === false);
+
+      const fraudExceedQty = PairSvc.validatePairing({
+        parentTracking: '66857237834109',
+        childTrackings: ['330101962451001', '330101942451002', '330101922451003'],
+        matchingOrders: shopeeParentOrder,
+        existingPairings: [],
+        isParentCancelled: false
+      });
+      assert('Anti-Fraud PairLock REJECTS exceeding order qty cap (3 boxes on qty=2)', fraudExceedQty.ok === false);
+
+      const savedPairing = [{
+        id: 'PAIR-TEST-1',
+        parentTracking: '66857237834109',
+        orderId: '261107N1UNWQQ1',
+        sku: 'Qs-MODINO-L',
+        expectedQty: 2,
+        childTrackings: ['330101962451001', '330101942451002'],
+        pairedBy: 'แอดมิน'
+      }];
+
+      const fraudReuseChild = PairSvc.validatePairing({
+        parentTracking: '66859999999999',
+        childTrackings: ['330101962451001', '330101942451002'],
+        matchingOrders: [{ id: 'o-other', shipDate: today, orderId: 'ORD-OTHER', trackingId: '66859999999999', cleanTracking: '66859999999999', qty: 2 }],
+        existingPairings: savedPairing,
+        isParentCancelled: false
+      });
+      assert('Anti-Fraud PairLock REJECTS reusing child tracking already paired to another order', fraudReuseChild.ok === false);
+
+      const idxPaired = Core.buildIndexes([...orders7Days, ...shopeeParentOrder], [], blacklist, today, savedPairing);
+      const evChild1 = Core.evaluateScan('330101962451001', idxPaired, today);
+      const evChild2 = Core.evaluateScan('330101942451002', idxPaired, today);
+      const evOldParent = Core.evaluateScan('66857237834109', idxPaired, today);
+      const evUnpairedBest = Core.evaluateScan('330101991526001', idxPaired, today);
+      assert('GREEN: Admin-paired BEST child 1/2 passes and maps to 66857237834109', evChild1.status === 'PASS' && evChild1.isAdminPaired === true && evChild1.parentTracking === '66857237834109' && evChild1.subBoxLabel.includes('1/2'));
+      assert('GREEN: Admin-paired BEST child 2/2 passes and maps to 66857237834109', evChild2.status === 'PASS' && evChild2.subBoxLabel.includes('2/2'));
+      assert('RED SUPERSEDED: Scanning OLD Shopee label 66857237834109 after split-pairing is BLOCKED!', evOldParent.status === 'SUPERSEDED_PARENT');
+      assert('ORANGE UNPAIRED: Unpaired BEST 330... label is flagged isUnpairedBestSplit=true (no worker self-link)', evUnpairedBest.status === 'NOT_FOUND' && evUnpairedBest.isUnpairedBestSplit === true);
+
+      const idxPairedCancelled = Core.buildIndexes(orders7Days, [], [...blacklist, { trackingId: '66857237834109', cleanTracking: '66857237834109', orderStatus: 'ยกเลิกแล้ว' }], today, savedPairing);
+      assert('RED CANCELLED: Paired child 330...001 triggers CANCELLED alarm if parent 6685... gets cancelled!', Core.evaluateScan('330101962451001', idxPairedCancelled, today).status === 'CANCELLED');
+
+      const flashDash = PairSvc.resolveFlashSubBoxCandidate('tH63039CEPV61d-1', (cand) => cand === 'TH63039CEPV61D');
+      assert('Flash Express hyphenated sub-box tH63039CEPV61d-1 resolves cleanly to TH63039CEPV61D', flashDash && flashDash.parentTracking === 'TH63039CEPV61D' && flashDash.boxIndex === 1);
 
       summaryEl.innerHTML = failed === 0
         ? `<span class="pass">✅ ALL ${passed}/${passed + failed} TESTS PASSED!</span>`

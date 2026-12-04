@@ -6,6 +6,7 @@
 const CACHE_NAME = 'qc-fast-scan-v4.2';
 const SHELL_ASSETS = [
   './fast-scan',
+  './split-pairing-service.js',
   './fast-scan.js',
   './fast-scan-audio.js',
   './fast-scan-camera.js',

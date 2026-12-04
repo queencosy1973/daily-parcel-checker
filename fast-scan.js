@@ -176,9 +176,9 @@
   }
 
   /**
-   * Build fast O(1) lookup indexes from orders (7 days), scans (7 days), and cancelled blacklist.
+   * Build fast O(1) lookup indexes from orders (7 days), scans (7 days), cancelled blacklist, and Admin split pairings.
    */
-  function buildIndexes(orders7Days, scans7Days, blacklist, todayDate) {
+  function buildIndexes(orders7Days, scans7Days, blacklist, todayDate, pairings = []) {
     const validOrderMap = new Map();       // cleanTracking -> order (prefer today's order)
     const validOrderByIdMap = new Map();   // cleanOrderId -> order
     const cancelledOrderMap = new Map();   // cleanTracking -> cancelled order
@@ -187,6 +187,13 @@
     const activeScansMap = new Map();      // cleanTracking -> earliest active scan across 7 days
     const subBoxCountByParent = new Map(); // parentTracking -> Set of scanned child cleanTrackings
     const knownSet = new Set();
+
+    const pairingLookup = (typeof SplitPairingService !== 'undefined' && SplitPairingService.buildPairingLookup)
+      ? SplitPairingService.buildPairingLookup(pairings || [])
+      : { childToPairing: new Map(), parentToPairing: new Map() };
+
+    pairingLookup.childToPairing.forEach((_, childTrk) => knownSet.add(childTrk));
+    pairingLookup.parentToPairing.forEach((_, parentTrk) => knownSet.add(parentTrk));
 
     const isOrderCancelled = (o) => {
       if (!o) return false;
@@ -256,18 +263,20 @@
       blacklistByOrderId,
       activeScansMap,
       subBoxCountByParent,
+      pairingLookup,
       knownSet
     };
   }
 
   /**
-   * 4-Color Real-Time Verification Engine:
+   * 4-Color Real-Time Verification Engine (with Anti-Fraud Admin Split-Parcel Pair-Lock):
    * Priority:
    *   1. FILTER_REJECT (short/non-tracking barcode)
-   *   2. RED   (CANCELLED — Blacklist or isCancelled order, including Flash parent)
-   *   3. YELLOW (DUPLICATE — already scanned today or in past 7 days)
-   *   4. GREEN  (PASS — matched valid order, including Flash sub-box TH...1 / TH...2 -> TH...)
-   *   5. ORANGE (NOT_FOUND — valid tracking format, offer [Save Off-System] / [Cancel])
+   *   2. RED   (CANCELLED — Blacklist or isCancelled order, including Admin-paired parent & Flash parent)
+   *   3. RED   (SUPERSEDED_PARENT — Old original label scanned AFTER Admin split it into child labels!)
+   *   4. YELLOW (DUPLICATE — already scanned today or in past 7 days)
+   *   5. GREEN  (PASS — Admin-paired child box, direct valid order, or Flash sub-box TH...1 / TH...-1 -> TH...)
+   *   6. ORANGE (NOT_FOUND — valid tracking format; unpaired BEST 330... shows anti-fraud admin-pair notice)
    */
   function evaluateScan(rawCode, indexes, todayDate) {
     const raw = String(rawCode || '').trim();
@@ -282,10 +291,16 @@
     }
 
     const clean = filter.clean;
-    const subBox = resolveFlashSubBox(raw, indexes.validOrderMap, indexes.blacklistMap, indexes.cancelledOrderMap);
+    const pairingLookup = indexes.pairingLookup || { childToPairing: new Map(), parentToPairing: new Map() };
+    const pairedChildInfo = pairingLookup.childToPairing.get(clean) || null;
+    const supersededPairing = pairingLookup.parentToPairing.get(clean) || null;
+
+    const subBox = pairedChildInfo
+      ? { isSubBox: true, parentTracking: pairedChildInfo.parentTracking, boxIndex: pairedChildInfo.boxIndex, clean }
+      : resolveFlashSubBox(raw, indexes.validOrderMap, indexes.blacklistMap, indexes.cancelledOrderMap);
     const parentTrk = subBox.isSubBox ? subBox.parentTracking : '';
 
-    // 1. 🔴 RED: CANCELLED BLACKLIST CHECK (Highest Priority!)
+    // 1. 🔴 RED: CANCELLED BLACKLIST CHECK (Highest Priority! Includes Admin-paired parent & Flash parent)
     const cancelledHit =
       indexes.blacklistMap.get(clean) ||
       (parentTrk ? indexes.blacklistMap.get(parentTrk) : null) ||
@@ -307,7 +322,26 @@
       };
     }
 
-    // 2. 🟡 YELLOW: DUPLICATE CHECK (Today + Past 7 Days)
+    // 2. 🔴 RED: SUPERSEDED ORIGINAL LABEL LOCK (Anti-Fraud: prevents using old label to sneak an extra sofa!)
+    if (supersededPairing) {
+      const parentOrder = indexes.validOrderMap.get(clean) || {
+        orderId: supersededPairing.orderId || '',
+        sku: supersededPairing.sku || '',
+        qty: supersededPairing.expectedQty || supersededPairing.childTrackings.length
+      };
+      return {
+        status: 'SUPERSEDED_PARENT',
+        raw,
+        clean,
+        order: parentOrder,
+        pairing: supersededPairing,
+        carrier: supersededPairing.carrier || FastScanImport.detectCarrier(raw, ''),
+        platform: supersededPairing.platform || 'Shopee',
+        cancelReason: `ออเดอร์นี้ถูกแอดมินจับคู่แยกเป็นใบใหม่ ${supersededPairing.childTrackings.length} กล่องแล้ว (${supersededPairing.childTrackings.join(', ')}) — ห้ามยิงใบเดิมขึ้นรถ!`
+      };
+    }
+
+    // 3. 🟡 YELLOW: DUPLICATE CHECK (Today + Past 7 Days)
     const prevScan = indexes.activeScansMap.get(clean);
     if (prevScan) {
       const isCrossDay = Boolean(prevScan.scanDate && prevScan.scanDate !== todayDate);
@@ -322,7 +356,33 @@
       };
     }
 
-    // 3. 🟢 GREEN: VALID ORDER MATCH (Direct Tracking, Flash Sub-Box Parent, or Order ID)
+    // 4. 🟢 GREEN: ADMIN-PAIRED CHILD LABEL MATCH (BEST 330...001 / 330...002 -> Parent 6685...)
+    if (pairedChildInfo) {
+      const pairing = pairedChildInfo.pairing;
+      const matchedParentOrder = indexes.validOrderMap.get(pairedChildInfo.parentTracking) || {
+        orderId: pairing.orderId || '',
+        sku: pairing.sku || 'โซฟา QueenCosy',
+        qty: pairing.expectedQty || pairedChildInfo.totalBoxes,
+        carrier: pairing.carrier || 'BEST Express',
+        platform: pairing.platform || 'Shopee'
+      };
+      return {
+        status: 'PASS',
+        raw,
+        clean,
+        order: matchedParentOrder,
+        isSubBox: true,
+        isAdminPaired: true,
+        pairedBy: pairing.pairedBy || 'แอดมิน',
+        parentTracking: pairedChildInfo.parentTracking,
+        boxIndex: pairedChildInfo.boxIndex,
+        subBoxLabel: `กล่อง ${pairedChildInfo.boxIndex}/${pairedChildInfo.totalBoxes} (แอดมินจับคู่แล้ว)`,
+        carrier: matchedParentOrder.carrier || 'BEST Express',
+        platform: matchedParentOrder.platform || pairing.platform || 'Shopee'
+      };
+    }
+
+    // 5. 🟢 GREEN: DIRECT VALID ORDER MATCH OR FLASH SUB-BOX OR ORDER ID
     let matchedOrder = indexes.validOrderMap.get(clean) || null;
     let isSubBoxMatch = false;
     let subBoxLabel = '';
@@ -356,13 +416,17 @@
       };
     }
 
-    // 4. 🟠 ORANGE: NOT FOUND IN ORDER LIST
+    // 6. 🟠 ORANGE: NOT FOUND IN ORDER LIST (Flag unpaired BEST 330... split label for anti-fraud awareness)
+    const isUnpairedBestSplit = Boolean(
+      typeof SplitPairingService !== 'undefined' && SplitPairingService.parseBestSplitBarcode(raw)
+    );
     return {
       status: 'NOT_FOUND',
       raw,
       clean,
-      carrier: FastScanImport.detectCarrier(raw, ''),
-      platform: 'นอกระบบ/รอนำเข้า'
+      isUnpairedBestSplit,
+      carrier: isUnpairedBestSplit ? 'BEST Express (ใบแยกชิ้น)' : FastScanImport.detectCarrier(raw, ''),
+      platform: isUnpairedBestSplit ? 'รอแอดมินจับคู่' : 'นอกระบบ/รอนำเข้า'
     };
   }
 
@@ -429,6 +493,9 @@
       orders7Days: [],
       scans7Days: [],
       blacklist: [],
+      pairings: [],
+      adminPin: '1973',
+      adminUnlocked: false,
       blockedAlertsToday: [],
       offlineQueue: [],
       indexes: null,
@@ -515,6 +582,13 @@
       if (Array.isArray(localOrders) && localOrders.length > 0) state.orders7Days = localOrders;
       if (Array.isArray(localScans) && localScans.length > 0) state.scans7Days = localScans;
 
+      // Hydrate Admin Split Pairings from localStorage
+      if (typeof SyncService.getLocalPairings === 'function') {
+        const localPairData = SyncService.getLocalPairings();
+        state.pairings = localPairData.pairings || [];
+        state.adminPin = localPairData.adminPin || '1973';
+      }
+
       // Hydrate richer 7-day cache from IndexedDB if available
       SyncService.idbGet('fastscan_7d_cache').then((cached) => {
         if (cached) {
@@ -551,7 +625,7 @@
     }
 
     function rebuildIndexes() {
-      state.indexes = buildIndexes(state.orders7Days, state.scans7Days, state.blacklist, state.today);
+      state.indexes = buildIndexes(state.orders7Days, state.scans7Days, state.blacklist, state.today, state.pairings);
     }
 
     function rebuildAndRender() {
@@ -592,10 +666,17 @@
       renderSyncBadge();
 
       try {
-        const [recentDays, cloudBlacklist] = await Promise.all([
+        const [recentDays, cloudBlacklist, cloudPairings] = await Promise.all([
           SyncService.fetchRecentCloudData(7, state.today),
-          SyncService.fetchCancelBlacklist()
+          SyncService.fetchCancelBlacklist(),
+          typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings() : Promise.resolve({ pairings: [], adminPin: '1973' })
         ]);
+
+        // Sync Admin Split Pairings
+        if (cloudPairings && Array.isArray(cloudPairings.pairings)) {
+          state.pairings = cloudPairings.pairings;
+          if (cloudPairings.adminPin) state.adminPin = cloudPairings.adminPin;
+        }
 
         // Merge Blacklist
         if (Array.isArray(cloudBlacklist) && cloudBlacklist.length > 0) {
@@ -756,7 +837,7 @@
     // -----------------------------------------------------------------------
     function handleIncomingCode(rawInput, sourceType = 'camera') {
       // If RED alarm or ORANGE decision is currently locked on screen, ignore camera reads
-      if (sourceType === 'camera' && (state.activeOverlayStatus === 'CANCELLED' || state.activeOverlayStatus === 'NOT_FOUND')) {
+      if (sourceType === 'camera' && (state.activeOverlayStatus === 'CANCELLED' || state.activeOverlayStatus === 'SUPERSEDED_PARENT' || state.activeOverlayStatus === 'NOT_FOUND')) {
         return false;
       }
 
@@ -819,6 +900,15 @@
         FastScanCamera.setPaused(true);
         recordBlockedAlert(evaluation);
         showTrafficOverlay('CANCELLED', evaluation);
+        renderBottomList();
+        return true;
+      }
+
+      if (evaluation.status === 'SUPERSEDED_PARENT') {
+        FastScanAudio.playCancelledAlarm('หยุด! ออเดอร์นี้แยกใบใหม่แล้ว ห้ามยิงใบเดิมขึ้นรถ!');
+        FastScanCamera.setPaused(true);
+        recordBlockedAlert(evaluation);
+        showTrafficOverlay('SUPERSEDED_PARENT', evaluation);
         renderBottomList();
         return true;
       }
@@ -1020,6 +1110,41 @@
             dismissTrafficOverlay();
           });
         }
+      } else if (status === 'SUPERSEDED_PARENT') {
+        overlay.classList.add('bg-red-700', 'animate-red-alarm');
+        const ord = evaluation.order || {};
+        const children = evaluation.pairing?.childTrackings || [];
+        card.innerHTML = `
+          <div class="text-center space-y-4 w-full">
+            <div class="w-24 h-24 rounded-full bg-white text-red-700 mx-auto flex items-center justify-center shadow-2xl animate-pulse">
+              <i data-lucide="shield-ban" class="w-16 h-16 stroke-[2.8]"></i>
+            </div>
+            <div class="space-y-1">
+              <div class="inline-block px-3 py-1 rounded-full bg-yellow-300 text-red-950 font-black text-sm uppercase tracking-wider">🔒 ล็อกป้องกันส่งซ้ำ!</div>
+              <div class="text-3xl font-black text-white leading-tight drop-shadow">ห้ามยิงใบเดิมขึ้นรถ!<br>ออเดอร์นี้แยกใบใหม่แล้ว</div>
+            </div>
+            <div class="bg-black/40 rounded-2xl p-4 border-2 border-yellow-300/80 text-left space-y-2">
+              <div class="text-xs text-red-200 font-bold">ใบเดิมที่ถูกล็อก</div>
+              <div class="font-mono text-xl font-black text-yellow-200 break-all">${escapeHtml(evaluation.raw)}</div>
+              <div class="text-sm font-bold text-white">สินค้า: ${escapeHtml(ord.sku || '-')}</div>
+              <div class="pt-2 border-t border-white/20 space-y-1">
+                <div class="text-xs font-bold text-emerald-300">✅ กรุณายิงใบแยกชิ้นที่แอดมินผูกไว้แทน:</div>
+                ${children.map((c, i) => `<div class="font-mono text-xs font-bold text-white bg-white/10 px-2 py-1 rounded">กล่อง ${i + 1}/${children.length}: ${escapeHtml(c)}</div>`).join('')}
+              </div>
+            </div>
+            <button id="btn-ack-superseded" class="w-full py-4 px-5 rounded-2xl bg-white text-red-800 font-black text-xl shadow-2xl active:scale-95 transition border-4 border-yellow-300">
+              🛑 รับทราบ — ห้ามใช้ใบเดิม
+            </button>
+          </div>
+        `;
+        overlay.onclick = null;
+        const ackBtn = $('btn-ack-superseded');
+        if (ackBtn) {
+          ackBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            dismissTrafficOverlay();
+          });
+        }
       } else if (status === 'DUPLICATE') {
         overlay.classList.add('bg-amber-500/95');
         const prev = evaluation.prevScan || {};
@@ -1057,6 +1182,12 @@
         state.overlayTimer = setTimeout(dismissTrafficOverlay, 3400);
       } else if (status === 'NOT_FOUND') {
         overlay.classList.add('bg-orange-600/95');
+        const unpairedBestBanner = evaluation.isUnpairedBestSplit
+          ? `<div class="bg-red-950/85 border-2 border-yellow-300 rounded-xl p-3 text-left text-xs text-yellow-100 font-bold leading-relaxed">
+               🔒 <strong>ตรวจพบใบแยกชิ้น BEST Express (330...) ที่แอดมินยังไม่ได้จับคู่!</strong><br>
+               เพื่อป้องกันการทุจริต กรุณาส่งให้แอดมินยิงจับคู่กับใบ Shopee เดิมในเมนู <strong>"จับคู่ใบแยกชิ้น (Admin)"</strong> ก่อนนำขึ้นรถ
+             </div>`
+          : '';
         card.innerHTML = `
           <div class="text-center space-y-4 w-full text-white">
             <div class="w-20 h-20 rounded-full bg-white/20 border-4 border-white mx-auto flex items-center justify-center shadow-xl">
@@ -1064,21 +1195,24 @@
             </div>
             <div>
               <div class="text-3xl sm:text-4xl font-black tracking-tight">ไม่พบในรายการส่ง</div>
-              <div class="text-sm font-semibold text-orange-100 mt-1">ไม่อยู่ในไฟล์ออเดอร์วันนี้ (อาจเป็นงานร้านส่ง / เคลม / ยังไม่นำเข้าไฟล์)</div>
+              <div class="text-sm font-semibold text-orange-100 mt-1">${evaluation.isUnpairedBestSplit ? 'ใบแยกชิ้นนี้ยังไม่ได้รับการยืนยันจับคู่จากแอดมิน' : 'ไม่อยู่ในไฟล์ออเดอร์วันนี้ (อาจเป็นงานร้านส่ง / เคลม / ยังไม่นำเข้าไฟล์)'}</div>
             </div>
+            ${unpairedBestBanner}
             <div class="bg-black/30 rounded-2xl p-4 border border-white/25 text-left space-y-1.5">
               <div class="text-xs text-orange-200 font-bold">Tracking ID</div>
               <div class="font-mono text-2xl font-black text-white break-all">${escapeHtml(evaluation.raw)}</div>
               <div class="text-sm font-bold text-orange-100">ขนส่งที่ตรวจพบ: ${escapeHtml(evaluation.carrier || '-')}</div>
             </div>
             <div class="space-y-2.5 pt-1">
+              ${evaluation.isUnpairedBestSplit ? '' : `
               <button id="btn-save-offsystem" class="w-full py-4 px-5 rounded-2xl bg-white text-orange-700 font-black text-lg shadow-2xl active:scale-95 transition flex items-center justify-center gap-2">
                 <i data-lucide="package-plus" class="w-6 h-6"></i>
                 บันทึกเป็นส่งนอกระบบ
               </button>
+              `}
               <button id="btn-cancel-notfound" class="w-full py-3.5 px-5 rounded-2xl bg-black/40 border-2 border-white/50 text-white font-black text-base active:scale-95 transition flex items-center justify-center gap-2">
                 <i data-lucide="x" class="w-5 h-5"></i>
-                ยกเลิกไม่บันทึก
+                ${evaluation.isUnpairedBestSplit ? 'รับทราบ — ส่งให้แอดมินจับคู่ก่อน' : 'ยกเลิกไม่บันทึก'}
               </button>
             </div>
           </div>
@@ -1640,7 +1774,7 @@
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
       // Allow Space/Enter to acknowledge RED alert or dismiss overlay
-      if (state.activeOverlayStatus === 'CANCELLED' && (e.key === 'Enter' || e.key === ' ')) {
+      if ((state.activeOverlayStatus === 'CANCELLED' || state.activeOverlayStatus === 'SUPERSEDED_PARENT') && (e.key === 'Enter' || e.key === ' ')) {
         e.preventDefault();
         dismissTrafficOverlay();
         return;
@@ -1756,10 +1890,310 @@
         persistLocalCaches();
         rebuildAndRender();
         showMiniToast(`🛡️ อัปเดต Blacklist ยกเลิกล่าสุด (${state.blacklist.length} รายการ)`);
+      },
+      onRemotePairings: (remotePairings) => {
+        if (!Array.isArray(remotePairings)) return;
+        state.pairings = remotePairings;
+        SyncService.saveLocalPairings(state.pairings, state.adminPin);
+        rebuildAndRender();
+        showMiniToast(`🔗 อัปเดตใบแยกชิ้นที่แอดมินจับคู่แล้ว (${state.pairings.length} ชุด)`, 'emerald');
       }
     });
 
+    // -----------------------------------------------------------------------
+    // ADMIN PAIR-LOCK MODAL (ANTI-FRAUD DUAL-SCAN PAIRING ON MOBILE)
+    // -----------------------------------------------------------------------
+    function setupAdminPairModal() {
+      const modal = $('modal-admin-pair');
+      const btnOpen = $('btn-open-admin-pair');
+      const btnClose = $('btn-close-admin-pair');
+      const pinGate = $('admin-pair-pin-gate');
+      const workspace = $('admin-pair-workspace');
+      const inputPin = $('input-admin-pair-pin');
+      const btnUnlock = $('btn-unlock-admin-pair');
+      const pinErr = $('admin-pair-pin-err');
+
+      const inputParent = $('input-pair-parent');
+      const parentInfo = $('pair-parent-info');
+      const inputChild = $('input-pair-child');
+      const btnAddChild = $('btn-pair-add-child');
+      const childListEl = $('pair-children-list');
+      const inputPhoto = $('input-pair-photo');
+      const photoStatus = $('pair-photo-status');
+      const btnSave = $('btn-pair-save');
+      const msgBox = $('pair-msg-box');
+      const existingListEl = $('pair-existing-list');
+
+      let draftParent = '';
+      let draftMatchingOrders = [];
+      let draftChildren = [];
+      let draftPhotoDataUrl = '';
+
+      function showPairMsg(text, isErr = false) {
+        if (!msgBox) return;
+        msgBox.classList.remove('hidden');
+        msgBox.className = isErr
+          ? 'p-2.5 rounded-xl bg-red-950/80 border border-red-500 text-red-200 text-xs font-bold'
+          : 'p-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500 text-emerald-200 text-xs font-bold';
+        msgBox.textContent = text;
+      }
+
+      function renderDraftChildren() {
+        if (!childListEl) return;
+        if (draftChildren.length === 0) {
+          childListEl.innerHTML = '<div class="text-[11px] text-slate-500 text-center py-2">ยังไม่ได้สแกนใบแยกชิ้น (ยิงใบ 1/2 แล้วตามด้วย 2/2)</div>';
+          return;
+        }
+        childListEl.innerHTML = draftChildren.map((c, idx) => `
+          <div class="flex items-center justify-between bg-slate-950 px-3 py-2 rounded-lg border border-slate-700 text-xs font-mono">
+            <span class="text-emerald-300 font-bold">กล่อง ${idx + 1}: ${escapeHtml(c)}</span>
+            <button data-rm-child="${idx}" class="text-red-400 hover:text-red-300 text-xs font-sans font-bold">ลบ</button>
+          </div>
+        `).join('');
+        childListEl.querySelectorAll('[data-rm-child]').forEach((b) => {
+          b.addEventListener('click', () => {
+            draftChildren.splice(parseInt(b.dataset.rmChild, 10), 1);
+            renderDraftChildren();
+          });
+        });
+      }
+
+      function renderExistingPairings() {
+        if (!existingListEl) return;
+        if (!state.pairings || state.pairings.length === 0) {
+          existingListEl.innerHTML = '<div class="text-[11px] text-slate-500 text-center py-3">ยังไม่มีรายการจับคู่ใบแยกชิ้น</div>';
+          return;
+        }
+        existingListEl.innerHTML = state.pairings.slice(0, 20).map((p) => `
+          <div class="bg-slate-950/90 p-2.5 rounded-xl border border-slate-800 space-y-1 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono font-bold text-amber-300">เดิม: ${escapeHtml(p.parentTracking)}</span>
+              <div class="flex items-center gap-1.5">
+                ${p.hasEvidencePhoto ? `<button data-pair-photo="${escapeHtml(p.evidenceImageId || p.id)}" class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">📸 รูป</button>` : ''}
+                <button data-del-pair="${escapeHtml(p.parentTracking)}" class="px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 text-[10px] font-bold">ยกเลิก</button>
+              </div>
+            </div>
+            <div class="text-[11px] text-slate-300 truncate">${escapeHtml(p.sku || '-')} (${p.childTrackings.length} กล่อง · โดย ${escapeHtml(p.pairedBy || 'แอดมิน')})</div>
+            <div class="flex flex-wrap gap-1">
+              ${(p.childTrackings || []).map((c, i) => `<span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">${i + 1}/${p.childTrackings.length}: ${escapeHtml(c)}</span>`).join('')}
+            </div>
+          </div>
+        `).join('');
+
+        existingListEl.querySelectorAll('[data-pair-photo]').forEach((b) => {
+          b.addEventListener('click', () => openPhotoViewer(b.dataset.pairPhoto));
+        });
+        existingListEl.querySelectorAll('[data-del-pair]').forEach((b) => {
+          b.addEventListener('click', async () => {
+            const target = b.dataset.delPair;
+            if (!confirm(`ยืนยันยกเลิกการจับคู่ของ ${target}?`)) return;
+            const remaining = state.pairings.filter((x) => normalizeTracking(x.parentTracking) !== normalizeTracking(target));
+            const res = await SyncService.pushSplitPairings(remaining, { replace: true, updatedBy: state.scannerName, adminPin: state.adminPin });
+            state.pairings = res.pairings || remaining;
+            rebuildAndRender();
+            renderExistingPairings();
+            showPairMsg(`ยกเลิกการจับคู่ ${target} เรียบร้อยแล้ว`);
+          });
+        });
+      }
+
+      function verifyParentInput() {
+        const clean = normalizeTracking(inputParent?.value || '');
+        draftParent = '';
+        draftMatchingOrders = [];
+        if (!clean) {
+          if (parentInfo) parentInfo.innerHTML = '';
+          return;
+        }
+        const isCancelled = Boolean(state.indexes.blacklistMap.get(clean) || state.indexes.cancelledOrderMap.get(clean));
+        if (isCancelled) {
+          if (parentInfo) parentInfo.innerHTML = '<div class="text-xs text-red-400 font-bold">🚫 ออเดอร์นี้ถูกยกเลิกแล้ว! ห้ามจับคู่เด็ดขาด</div>';
+          return;
+        }
+        const matches = state.orders7Days.filter((o) => o && !o.isCancelled && normalizeTracking(o.cleanTracking || o.trackingId) === clean);
+        if (matches.length === 0) {
+          if (parentInfo) parentInfo.innerHTML = '<div class="text-xs text-amber-400 font-bold">⚠️ ไม่พบเลขพัสดุเดิมนี้ในรายการคำสั่งซื้อ 7 วันล่าสุด</div>';
+          return;
+        }
+        draftParent = clean;
+        draftMatchingOrders = matches;
+        const maxBoxes = SplitPairingService.computeMaxSplitBoxes(matches);
+        const ord = matches[0];
+        if (parentInfo) {
+          parentInfo.innerHTML = `
+            <div class="p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-xs space-y-0.5">
+              <div class="font-bold text-emerald-300">✅ พบออเดอร์จริง: ${escapeHtml(ord.orderId || clean)}</div>
+              <div class="text-white font-semibold">${escapeHtml(ord.sku || '-')} (จำนวน ${ord.qty || 1} ชิ้น)</div>
+              <div class="text-[11px] text-amber-300 font-bold">🔒 โควต้ากันโกง: ผูกใบแยกชิ้นได้สูงสุด ${maxBoxes} กล่อง</div>
+            </div>
+          `;
+        }
+        if (inputChild) inputChild.focus();
+      }
+
+      function addChildBarcode() {
+        const raw = (inputChild?.value || '').trim();
+        if (!raw) return;
+        const clean = normalizeTracking(raw);
+        if (inputChild) inputChild.value = '';
+        if (!clean || clean.length < 10) {
+          showPairMsg('เลขใบแยกชิ้นสั้นเกินไป', true);
+          return;
+        }
+        if (draftChildren.includes(clean)) {
+          showPairMsg('เลขนี้ถูกเพิ่มไปแล้ว', true);
+          return;
+        }
+        draftChildren.push(clean);
+        renderDraftChildren();
+        if (msgBox) msgBox.classList.add('hidden');
+      }
+
+      if (btnOpen && modal) {
+        btnOpen.addEventListener('click', () => {
+          FastScanCamera.setPaused(true);
+          modal.classList.remove('hidden');
+          if (state.adminUnlocked) {
+            if (pinGate) pinGate.classList.add('hidden');
+            if (workspace) workspace.classList.remove('hidden');
+            renderDraftChildren();
+            renderExistingPairings();
+            setTimeout(() => inputParent?.focus(), 100);
+          } else {
+            if (pinGate) pinGate.classList.remove('hidden');
+            if (workspace) workspace.classList.add('hidden');
+            if (pinErr) pinErr.classList.add('hidden');
+            if (inputPin) { inputPin.value = ''; setTimeout(() => inputPin.focus(), 100); }
+          }
+        });
+      }
+
+      if (btnClose && modal) {
+        btnClose.addEventListener('click', () => {
+          modal.classList.add('hidden');
+          FastScanCamera.setPaused(false);
+        });
+      }
+
+      if (btnUnlock && inputPin) {
+        const tryUnlock = () => {
+          if (inputPin.value.trim() === String(state.adminPin || '1973')) {
+            state.adminUnlocked = true;
+            if (pinGate) pinGate.classList.add('hidden');
+            if (workspace) workspace.classList.remove('hidden');
+            renderDraftChildren();
+            renderExistingPairings();
+            setTimeout(() => inputParent?.focus(), 100);
+          } else {
+            if (pinErr) {
+              pinErr.textContent = '❌ รหัส PIN แอดมินไม่ถูกต้อง';
+              pinErr.classList.remove('hidden');
+            }
+          }
+        };
+        btnUnlock.addEventListener('click', tryUnlock);
+        inputPin.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); tryUnlock(); } });
+      }
+
+      if (inputParent) {
+        inputParent.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); verifyParentInput(); } });
+        inputParent.addEventListener('blur', verifyParentInput);
+      }
+
+      if (btnAddChild) btnAddChild.addEventListener('click', addChildBarcode);
+      if (inputChild) {
+        inputChild.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addChildBarcode(); } });
+      }
+
+      if (inputPhoto) {
+        inputPhoto.addEventListener('change', (e) => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+              const ratio = Math.min(1, 960 / img.width);
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(img.width * ratio));
+              canvas.height = Math.max(1, Math.round(img.height * ratio));
+              canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+              draftPhotoDataUrl = canvas.toDataURL('image/jpeg', 0.65);
+              if (photoStatus) photoStatus.textContent = '📸 แนบรูปหลักฐานใบแยกชิ้นเรียบร้อย';
+            };
+            img.src = reader.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      if (btnSave) {
+        btnSave.addEventListener('click', async () => {
+          verifyParentInput();
+          const isCancelled = Boolean(draftParent && (state.indexes.blacklistMap.get(draftParent) || state.indexes.cancelledOrderMap.get(draftParent)));
+          const check = SplitPairingService.validatePairing({
+            parentTracking: draftParent,
+            childTrackings: draftChildren,
+            matchingOrders: draftMatchingOrders,
+            existingPairings: state.pairings,
+            isParentCancelled: isCancelled
+          });
+          if (!check.ok) {
+            FastScanAudio.playNotFound();
+            showPairMsg(check.error, true);
+            return;
+          }
+
+          const ord = draftMatchingOrders[0];
+          const pairId = 'PAIR-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
+          const hasPhoto = Boolean(draftPhotoDataUrl);
+          if (hasPhoto) {
+            await SyncService.saveEvidenceImage(pairId, draftPhotoDataUrl, {
+              trackingId: check.cleanParent,
+              orderId: ord.orderId || '',
+              scanDate: state.today
+            });
+          }
+
+          const entry = {
+            id: pairId,
+            parentTracking: check.cleanParent,
+            rawParentTracking: ord.trackingId || check.cleanParent,
+            orderId: ord.orderId || '',
+            sku: ord.sku || '',
+            platform: ord.platform || 'Shopee',
+            carrier: 'BEST Express',
+            shipDate: ord.shipDate || state.today,
+            expectedQty: check.maxBoxes,
+            childTrackings: check.cleanChildren,
+            groupSignature: check.groupSignature || '',
+            pairedBy: state.scannerName || 'แอดมิน',
+            pairedAt: new Date().toISOString(),
+            hasEvidencePhoto: hasPhoto,
+            evidenceImageId: hasPhoto ? pairId : ''
+          };
+
+          const res = await SyncService.pushSplitPairings([entry], { updatedBy: state.scannerName, adminPin: state.adminPin });
+          state.pairings = res.pairings || SplitPairingService.mergePairings(state.pairings, [entry]);
+          draftParent = '';
+          draftMatchingOrders = [];
+          draftChildren = [];
+          draftPhotoDataUrl = '';
+          if (inputParent) inputParent.value = '';
+          if (parentInfo) parentInfo.innerHTML = '';
+          if (photoStatus) photoStatus.textContent = 'ยังไม่ได้แนบรูป (แนะนำให้ถ่ายให้เห็นบรรทัด "หมายเหตุ")';
+          if (inputPhoto) inputPhoto.value = '';
+          renderDraftChildren();
+          renderExistingPairings();
+          rebuildAndRender();
+          FastScanAudio.playSoftConfirm();
+          showPairMsg(`✅ จับคู่สำเร็จ! ${entry.parentTracking} → ${entry.childTrackings.length} กล่อง (ซิงค์ไปยังทุกเครื่องแล้ว)`);
+        });
+      }
+    }
+
     setupImportModal();
+    setupAdminPairModal();
     rebuildAndRender();
 
     // Hydrate 7-day data & Blacklist from Supabase immediately

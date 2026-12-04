@@ -17,6 +17,9 @@
     activeMonth: getTodayString().substring(0, 7), // 'YYYY-MM'
     orders: [],
     scans: [],
+    pairings: [],
+    adminPin: '1973',
+    adminUnlocked: false,
     monthlyOrders: [], // consolidated deduplicated monthly orders with dispatch info
     monthlyScans: [],  // all monthly scans
     scannerName: 'เจ้าหน้าที่คลัง',
@@ -108,6 +111,11 @@
     const rawLocalOrders = SyncService.getLocalOrders();
     state.orders = typeof SyncService.deduplicateOrderArray === 'function' ? SyncService.deduplicateOrderArray(rawLocalOrders) : rawLocalOrders;
     state.scans = SyncService.getLocalScans();
+    if (typeof SyncService.getLocalPairings === 'function') {
+      const lp = SyncService.getLocalPairings();
+      state.pairings = lp.pairings || [];
+      state.adminPin = lp.adminPin || '1973';
+    }
 
     // Resiliently hydrate from IndexedDB ONLY if localStorage was completely empty
     if (typeof SyncService.idbGet === 'function') {
@@ -170,6 +178,16 @@
       onRemoteOrders: (remoteOrders) => {
         handleRemoteOrdersBatch(remoteOrders);
       },
+      onRemotePairings: (remotePairings) => {
+        if (Array.isArray(remotePairings)) {
+          state.pairings = remotePairings;
+          if (typeof SyncService.saveLocalPairings === 'function') {
+            SyncService.saveLocalPairings(state.pairings, state.adminPin);
+          }
+          reconcileScansAndOrders();
+          renderAll();
+        }
+      },
       onSyncStatus: (status) => {
         updateCloudSyncStatusUi(status);
       }
@@ -194,6 +212,7 @@
     setupOrderActionModal();
     setupCloudSyncControls();
     setupDailyReportControls();
+    setupDesktopPairModal();
 
     // 4. Check if Mobile View requested via URL hash
     if (window.location.hash === '#scanner' || window.innerWidth < 768) {
@@ -498,8 +517,44 @@
     });
 
     const allScannedTrackings = new Set();
+    const orderTrkSet = new Set(state.orders.map((o) => o && o.cleanTracking).filter(Boolean));
+    const pairingLookup = (typeof SplitPairingService !== 'undefined' && SplitPairingService.buildPairingLookup)
+      ? SplitPairingService.buildPairingLookup(state.pairings || [])
+      : { childToPairing: new Map(), parentToPairing: new Map() };
+
+    const resolveParentForScan = (rawTrk, cleanTrk) => {
+      const c = cleanTrk || normalizeTracking(rawTrk);
+      if (!c) return '';
+      const paired = pairingLookup.childToPairing.get(c);
+      if (paired) return paired.parentTracking;
+      if (typeof SplitPairingService !== 'undefined' && SplitPairingService.resolveFlashSubBoxCandidate) {
+        const flash = SplitPairingService.resolveFlashSubBoxCandidate(rawTrk || c, (cand) => orderTrkSet.has(cand));
+        if (flash) return flash.parentTracking;
+      }
+      return '';
+    };
+
+    const pairedScannedByParent = new Map();
     state.scans.forEach((s) => {
-      if (s.cleanTracking && !s.isBlocked && !s.isPulledBack) allScannedTrackings.add(s.cleanTracking);
+      if (s.cleanTracking && !s.isBlocked && !s.isPulledBack) {
+        allScannedTrackings.add(s.cleanTracking);
+        const parent = resolveParentForScan(s.trackingId, s.cleanTracking);
+        if (parent) {
+          if (!pairedScannedByParent.has(parent)) pairedScannedByParent.set(parent, new Set());
+          pairedScannedByParent.get(parent).add(s.cleanTracking);
+          const pInfo = pairingLookup.parentToPairing.get(parent);
+          if (!pInfo) {
+            // Flash Express sub-box: any scanned child marks parent dispatched
+            allScannedTrackings.add(parent);
+          } else {
+            // Admin-paired BEST split: mark parent fully scanned when ALL paired child boxes are scanned
+            const scannedSet = pairedScannedByParent.get(parent);
+            if (pInfo.childTrackings.every((ch) => scannedSet.has(ch))) {
+              allScannedTrackings.add(parent);
+            }
+          }
+        }
+      }
     });
     todayOrders.forEach((o) => {
       if (o.isDispatched && o.cleanTracking) allScannedTrackings.add(o.cleanTracking);
@@ -522,8 +577,7 @@
     // 3. ยังไม่สแกน / ตกหล่น (พัสดุ) = uniqueOrdersCount - scannedOrdersCount
     const notScannedOrdersCount = Math.max(0, uniqueOrdersCount - scannedOrdersCount);
 
-    // 6. สแกนเกินรายการส่ง (พัสดุ) - Unique scans not present in today's orders
-    // Distinguish scans that match OTHER days' orders vs truly unmatched scans
+    // 6. สแกนเกินรายการส่ง (พัสดุ) - Unique scans not present in today's orders (excluding valid sub-box/paired child scans!)
     const otherDayOrderTrks = new Set();
     state.orders.forEach((o) => {
       if (o.shipDate !== targetDate && o.cleanTracking) {
@@ -534,9 +588,11 @@
     let crossDayExtraScansCount = 0;
     let unmatchedExtraScansCount = 0;
     Object.keys(scanTrackingCounts).forEach((trk) => {
-      if (!orderTrackingCounts[trk]) {
+      const sampleScan = todayScans.find((s) => s.cleanTracking === trk);
+      const resolvedParent = resolveParentForScan(sampleScan ? sampleScan.trackingId : trk, trk);
+      if (!orderTrackingCounts[trk] && !(resolvedParent && orderTrackingCounts[resolvedParent])) {
         extraScansCount++;
-        if (otherDayOrderTrks.has(trk)) {
+        if (otherDayOrderTrks.has(trk) || (resolvedParent && otherDayOrderTrks.has(resolvedParent))) {
           crossDayExtraScansCount++;
         } else {
           unmatchedExtraScansCount++;
@@ -617,14 +673,44 @@
       }
     }
 
+    // Check Admin Split-Parcel Pairing first (e.g. BEST 330...001 + 330...002 -> 6685...)
+    const pairingLookup = (typeof SplitPairingService !== 'undefined' && SplitPairingService.buildPairingLookup)
+      ? SplitPairingService.buildPairingLookup(state.pairings || [])
+      : { childToPairing: new Map(), parentToPairing: new Map() };
+    const splitPairing = pairingLookup.parentToPairing.get(order.cleanTracking);
+    if (splitPairing && Array.isArray(splitPairing.childTrackings) && splitPairing.childTrackings.length > 0) {
+      const scannedChildSet = new Set(
+        state.scans
+          .filter((s) => !s.isBlocked && !s.isPulledBack && splitPairing.childTrackings.includes(s.cleanTracking))
+          .map((s) => s.cleanTracking)
+      );
+      const scannedBoxes = scannedChildSet.size;
+      const totalBoxes = splitPairing.childTrackings.length;
+      if (scannedBoxes === 0) return 'ยังไม่สแกน / ตกหล่น';
+      if (scannedBoxes < totalBoxes) return `สแกนไม่ครบ (${scannedBoxes}/${totalBoxes} กล่อง)`;
+      return 'สแกนแล้ว';
+    }
+
+    // Check Flash Express sub-box scans (e.g. tH63039CEPV61d-1 / -2 -> TH63039CEPV61D)
+    const isSubBoxOfThisOrder = (s) => {
+      if (!s || s.isBlocked || s.isPulledBack) return false;
+      if (s.cleanTracking === order.cleanTracking) return true;
+      if (s.parentTracking && normalizeTracking(s.parentTracking) === order.cleanTracking) return true;
+      if (typeof SplitPairingService !== 'undefined' && SplitPairingService.resolveFlashSubBoxCandidate) {
+        const fl = SplitPairingService.resolveFlashSubBoxCandidate(s.trackingId || s.cleanTracking, (cand) => cand === order.cleanTracking);
+        if (fl && fl.parentTracking === order.cleanTracking) return true;
+      }
+      return false;
+    };
+
     // Count active scans (excluding pulled-back mid-dispatch cancellations)
-    const scanCountSameDay = state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking && !s.isBlocked && !s.isPulledBack).length;
-    const scanCountAnyDay = state.scans.filter((s) => s.cleanTracking === order.cleanTracking && !s.isBlocked && !s.isPulledBack).length;
+    const scanCountSameDay = state.scans.filter((s) => s.scanDate === order.shipDate && isSubBoxOfThisOrder(s)).length;
+    const scanCountAnyDay = state.scans.filter((s) => isSubBoxOfThisOrder(s)).length;
     const scanCount = scanCountSameDay > 0 ? scanCountSameDay : (scanCountAnyDay > 0 ? 1 : (order.isDispatched ? 1 : 0));
 
     if (scanCount === 0) {
       return 'ยังไม่สแกน / ตกหล่น';
-    } else if (scanCount > 1) {
+    } else if (scanCount > 1 && state.scans.filter((s) => s.scanDate === order.shipDate && s.cleanTracking === order.cleanTracking && !s.isBlocked && !s.isPulledBack).length > 1) {
       return 'สแกนซ้ำ';
     } else {
       return 'สแกนแล้ว';
@@ -642,6 +728,40 @@
 
     // 1. Try matching by tracking number on targetDate first
     let matchedOrders = clean ? state.orders.filter((o) => o.shipDate === targetDate && o.cleanTracking === clean) : [];
+
+    // 1a. Check Admin Split-Parcel Pairing (BEST 330...001/002 -> Parent 6685...) & Flash Express sub-box (TH...-1/-2 -> TH...)
+    let resolvedParentTrk = '';
+    if (matchedOrders.length === 0 && clean && typeof SplitPairingService !== 'undefined') {
+      const pairingLookup = SplitPairingService.buildPairingLookup(state.pairings || []);
+      const pairedChild = pairingLookup.childToPairing.get(clean);
+      if (pairedChild) {
+        resolvedParentTrk = pairedChild.parentTracking;
+        scan.parentTracking = resolvedParentTrk;
+        scan.subBoxLabel = `กล่อง ${pairedChild.boxIndex}/${pairedChild.totalBoxes} (แอดมินจับคู่แล้ว)`;
+      } else {
+        const orderTrkSet = new Set(state.orders.map((o) => o && o.cleanTracking).filter(Boolean));
+        const flashSub = SplitPairingService.resolveFlashSubBoxCandidate(raw || clean, (cand) => orderTrkSet.has(cand));
+        if (flashSub) {
+          resolvedParentTrk = flashSub.parentTracking;
+          scan.parentTracking = resolvedParentTrk;
+          scan.subBoxLabel = `กล่อง ${flashSub.boxIndex}`;
+        }
+      }
+      if (resolvedParentTrk) {
+        matchedOrders = state.orders.filter((o) => o.shipDate === targetDate && o.cleanTracking === resolvedParentTrk);
+        if (matchedOrders.length === 0) {
+          const allParentMatch = state.orders.filter((o) => o.cleanTracking === resolvedParentTrk);
+          if (allParentMatch.length > 0) {
+            matchedOrders = allParentMatch;
+            allParentMatch.forEach((o) => {
+              o.isDispatched = true;
+              o.actualScanDate = targetDate;
+              o.actualScanTime = scan.scanTime || '';
+            });
+          }
+        }
+      }
+    }
 
     // 1b. Fallback: Search across ALL orders on any date if not found on targetDate, WITHOUT changing o.shipDate!
     if (matchedOrders.length === 0 && clean) {
@@ -904,6 +1024,19 @@
         renderAll();
       }
       return true;
+    }
+
+    // ANTI-FRAUD GUARD: Block scanning an OLD superseded parent label if Admin already split-paired it!
+    if (effectiveClean && typeof SplitPairingService !== 'undefined') {
+      const pairingLookup = SplitPairingService.buildPairingLookup(state.pairings || []);
+      const superseded = pairingLookup.parentToPairing.get(effectiveClean);
+      if (superseded) {
+        if (triggerFeedback) {
+          AudioFeedback.blocked();
+          alert(`🔒 บล็อกห้ามยิงใบเดิมขึ้นรถ!\n\nออเดอร์ ${effectiveClean} ถูกแอดมินจับคู่แยกเป็นใบใหม่ ${superseded.childTrackings.length} กล่องแล้ว:\n${superseded.childTrackings.map((c, i) => `• กล่อง ${i + 1}: ${c}`).join('\n')}\n\nกรุณายิงบาร์โค้ดใบแยกชิ้นใหม่แทน ห้ามใช้ใบเดิมเด็ดขาด!`);
+        }
+        return false;
+      }
     }
 
     // CHECK IF ALREADY SCANNED TODAY -> HARD BLOCK DUPLICATES! (ignore previously pulled-back records)
@@ -1452,10 +1585,16 @@
       nextDateObj.setDate(nextDateObj.getDate() + 1);
       const nextDate = formatDate(nextDateObj);
 
-      const [cloudData, nextDayData] = await Promise.all([
+      const [cloudData, nextDayData, cloudPairings] = await Promise.all([
         SyncService.fetchCloudData(targetDate),
-        SyncService.fetchCloudData(nextDate).catch(() => null)
+        SyncService.fetchCloudData(nextDate).catch(() => null),
+        typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings().catch(() => null) : Promise.resolve(null)
       ]);
+
+      if (cloudPairings && Array.isArray(cloudPairings.pairings)) {
+        state.pairings = cloudPairings.pairings;
+        if (cloudPairings.adminPin) state.adminPin = cloudPairings.adminPin;
+      }
 
       const mergeCloudScans = (scansList, fallbackDate) => {
         if (!Array.isArray(scansList) || scansList.length === 0) return;
@@ -4111,6 +4250,259 @@
       selCarrier.addEventListener('change', (e) => {
         state.carrierFilter = e.target.value;
         renderOrdersTable();
+      });
+    }
+  }
+
+  // =========================================================================
+  // ADMIN PAIR-LOCK MODAL (DESKTOP ANTI-FRAUD SPLIT-PARCEL PAIRING)
+  // =========================================================================
+  function setupDesktopPairModal() {
+    const modal = $('modal-desktop-pair');
+    const btnOpen = $('btn-open-desktop-pair');
+    const btnClose = $('btn-close-desktop-pair');
+    const pinGate = $('desktop-pair-pin-gate');
+    const workspace = $('desktop-pair-workspace');
+    const inputPin = $('input-desktop-pair-pin');
+    const btnUnlock = $('btn-unlock-desktop-pair');
+    const pinErr = $('desktop-pair-pin-err');
+
+    const inputParent = $('input-desktop-pair-parent');
+    const parentInfo = $('desktop-pair-parent-info');
+    const inputChild = $('input-desktop-pair-child');
+    const btnAddChild = $('btn-desktop-pair-add-child');
+    const childListEl = $('desktop-pair-children-list');
+    const btnSave = $('btn-desktop-pair-save');
+    const msgBox = $('desktop-pair-msg');
+    const existingListEl = $('desktop-pair-existing-list');
+    const countBadge = $('desktop-pair-count');
+
+    let draftParent = '';
+    let draftMatchingOrders = [];
+    let draftChildren = [];
+    let recentOrdersCache = [];
+
+    function showMsg(text, isErr = false) {
+      if (!msgBox) return;
+      msgBox.classList.remove('hidden');
+      msgBox.className = isErr
+        ? 'p-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold'
+        : 'p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-bold';
+      msgBox.textContent = text;
+    }
+
+    function renderDraftChildren() {
+      if (!childListEl) return;
+      if (draftChildren.length === 0) {
+        childListEl.innerHTML = '<div class="text-[11px] text-slate-400 text-center py-2">ยังไม่ได้สแกนใบแยกชิ้น (ยิงใบ 1/2 แล้วตามด้วย 2/2)</div>';
+        return;
+      }
+      childListEl.innerHTML = draftChildren.map((c, idx) => `
+        <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200 font-mono text-xs">
+          <span class="font-bold text-emerald-700">กล่อง ${idx + 1}: ${escapeHtml(c)}</span>
+          <button data-desk-rm-child="${idx}" class="text-rose-600 hover:underline font-sans font-bold">ลบ</button>
+        </div>
+      `).join('');
+      childListEl.querySelectorAll('[data-desk-rm-child]').forEach((b) => {
+        b.addEventListener('click', () => {
+          draftChildren.splice(parseInt(b.dataset.deskRmChild, 10), 1);
+          renderDraftChildren();
+        });
+      });
+    }
+
+    function renderExistingPairings() {
+      if (countBadge) countBadge.textContent = `${(state.pairings || []).length} ชุด`;
+      if (!existingListEl) return;
+      if (!state.pairings || state.pairings.length === 0) {
+        existingListEl.innerHTML = '<div class="text-[11px] text-slate-400 text-center py-3">ยังไม่มีรายการจับคู่ใบแยกชิ้น</div>';
+        return;
+      }
+      existingListEl.innerHTML = state.pairings.slice(0, 30).map((p) => `
+        <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-200 space-y-1 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-mono font-bold text-amber-800">เดิม: ${escapeHtml(p.parentTracking)}</span>
+            <button data-desk-del-pair="${escapeHtml(p.parentTracking)}" class="px-2 py-0.5 rounded bg-rose-100 text-rose-700 hover:bg-rose-200 font-bold text-[10px]">ยกเลิกการผูก</button>
+          </div>
+          <div class="text-[11px] text-slate-600 truncate">${escapeHtml(p.sku || '-')} (โดย ${escapeHtml(p.pairedBy || 'แอดมิน')})</div>
+          <div class="flex flex-wrap gap-1">
+            ${(p.childTrackings || []).map((c, i) => `<span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">${i + 1}/${p.childTrackings.length}: ${escapeHtml(c)}</span>`).join('')}
+          </div>
+        </div>
+      `).join('');
+
+      existingListEl.querySelectorAll('[data-desk-del-pair]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const target = b.dataset.deskDelPair;
+          if (!confirm(`ยืนยันยกเลิกการจับคู่ของ ${target}?`)) return;
+          const remaining = state.pairings.filter((x) => normalizeTracking(x.parentTracking) !== normalizeTracking(target));
+          const res = await SyncService.pushSplitPairings(remaining, { replace: true, updatedBy: state.scannerName, adminPin: state.adminPin });
+          state.pairings = res.pairings || remaining;
+          reconcileScansAndOrders();
+          renderAll();
+          renderExistingPairings();
+          showMsg(`ยกเลิกการจับคู่ ${target} เรียบร้อยแล้ว`);
+        });
+      });
+    }
+
+    function verifyParent() {
+      const clean = normalizeTracking(inputParent?.value || '');
+      draftParent = '';
+      draftMatchingOrders = [];
+      if (!clean) {
+        if (parentInfo) parentInfo.innerHTML = '';
+        return;
+      }
+      const allCandidateOrders = [...state.orders, ...recentOrdersCache];
+      const matchesAll = allCandidateOrders.filter((o) => o && normalizeTracking(o.cleanTracking || o.trackingId) === clean);
+      const cancelledHit = matchesAll.find((o) => o.isCancelled || (o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
+      if (cancelledHit) {
+        if (parentInfo) parentInfo.innerHTML = '<div class="text-xs text-rose-600 font-bold">🚫 ออเดอร์นี้ถูกยกเลิกแล้ว! ห้ามจับคู่เด็ดขาด</div>';
+        return;
+      }
+      // Deduplicate by orderId + sku
+      const uniqMap = new Map();
+      matchesAll.forEach((o) => uniqMap.set(`${o.orderId}|${o.sku}`, o));
+      const uniqueMatches = Array.from(uniqMap.values());
+      if (uniqueMatches.length === 0) {
+        if (parentInfo) parentInfo.innerHTML = '<div class="text-xs text-amber-700 font-bold">⚠️ ไม่พบเลขพัสดุเดิมนี้ในรายการคำสั่งซื้อ (7 วันล่าสุด)</div>';
+        return;
+      }
+      draftParent = clean;
+      draftMatchingOrders = uniqueMatches;
+      const maxBoxes = SplitPairingService.computeMaxSplitBoxes(uniqueMatches);
+      const ord = uniqueMatches[0];
+      if (parentInfo) {
+        parentInfo.innerHTML = `
+          <div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs space-y-0.5">
+            <div class="font-bold text-emerald-800">✅ พบออเดอร์จริง: ${escapeHtml(ord.orderId || clean)} (วันส่ง ${escapeHtml(ord.shipDate || '-')})</div>
+            <div class="text-slate-800 font-semibold">${escapeHtml(ord.sku || '-')} (จำนวน ${ord.qty || 1} ชิ้น)</div>
+            <div class="text-[11px] text-amber-800 font-bold">🔒 โควต้ากันโกง: ผูกใบแยกชิ้นได้สูงสุด ${maxBoxes} กล่อง</div>
+          </div>
+        `;
+      }
+      if (inputChild) inputChild.focus();
+    }
+
+    function addChild() {
+      const clean = normalizeTracking(inputChild?.value || '');
+      if (inputChild) inputChild.value = '';
+      if (!clean || clean.length < 10) {
+        showMsg('เลขใบแยกชิ้นสั้นเกินไป', true);
+        return;
+      }
+      if (draftChildren.includes(clean)) {
+        showMsg('เลขใบแยกชิ้นนี้ถูกเพิ่มไปแล้ว', true);
+        return;
+      }
+      draftChildren.push(clean);
+      renderDraftChildren();
+      if (msgBox) msgBox.classList.add('hidden');
+    }
+
+    if (btnOpen && modal) {
+      btnOpen.addEventListener('click', async () => {
+        modal.classList.remove('hidden');
+        if (typeof SyncService.fetchRecentCloudData === 'function') {
+          SyncService.fetchRecentCloudData(7).then((days) => {
+            recentOrdersCache = [];
+            (days || []).forEach((d) => (d.orders || []).forEach((o) => recentOrdersCache.push(o)));
+          }).catch(() => {});
+        }
+        if (state.adminUnlocked) {
+          if (pinGate) pinGate.classList.add('hidden');
+          if (workspace) workspace.classList.remove('hidden');
+          renderDraftChildren();
+          renderExistingPairings();
+          setTimeout(() => inputParent?.focus(), 80);
+        } else {
+          if (pinGate) pinGate.classList.remove('hidden');
+          if (workspace) workspace.classList.add('hidden');
+          if (pinErr) pinErr.classList.add('hidden');
+          if (inputPin) { inputPin.value = ''; setTimeout(() => inputPin.focus(), 80); }
+        }
+        lucide.createIcons();
+      });
+    }
+
+    if (btnClose && modal) {
+      btnClose.addEventListener('click', () => modal.classList.add('hidden'));
+    }
+
+    if (btnUnlock && inputPin) {
+      const unlock = () => {
+        if (inputPin.value.trim() === String(state.adminPin || '1973')) {
+          state.adminUnlocked = true;
+          if (pinGate) pinGate.classList.add('hidden');
+          if (workspace) workspace.classList.remove('hidden');
+          renderDraftChildren();
+          renderExistingPairings();
+          setTimeout(() => inputParent?.focus(), 80);
+        } else if (pinErr) {
+          pinErr.textContent = '❌ รหัส PIN แอดมินไม่ถูกต้อง';
+          pinErr.classList.remove('hidden');
+        }
+      };
+      btnUnlock.addEventListener('click', unlock);
+      inputPin.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); unlock(); } });
+    }
+
+    if (inputParent) {
+      inputParent.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); verifyParent(); } });
+      inputParent.addEventListener('blur', verifyParent);
+    }
+    if (btnAddChild) btnAddChild.addEventListener('click', addChild);
+    if (inputChild) {
+      inputChild.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addChild(); } });
+    }
+
+    if (btnSave) {
+      btnSave.addEventListener('click', async () => {
+        verifyParent();
+        const check = SplitPairingService.validatePairing({
+          parentTracking: draftParent,
+          childTrackings: draftChildren,
+          matchingOrders: draftMatchingOrders,
+          existingPairings: state.pairings,
+          isParentCancelled: false
+        });
+        if (!check.ok) {
+          AudioFeedback.error();
+          showMsg(check.error, true);
+          return;
+        }
+        const ord = draftMatchingOrders[0];
+        const entry = {
+          id: 'PAIR-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+          parentTracking: check.cleanParent,
+          rawParentTracking: ord.trackingId || check.cleanParent,
+          orderId: ord.orderId || '',
+          sku: ord.sku || '',
+          platform: ord.platform || 'Shopee',
+          carrier: 'BEST Express',
+          shipDate: ord.shipDate || state.activeDate,
+          expectedQty: check.maxBoxes,
+          childTrackings: check.cleanChildren,
+          groupSignature: check.groupSignature || '',
+          pairedBy: state.scannerName || 'แอดมิน',
+          pairedAt: new Date().toISOString(),
+          hasEvidencePhoto: false,
+          evidenceImageId: ''
+        };
+        const res = await SyncService.pushSplitPairings([entry], { updatedBy: state.scannerName, adminPin: state.adminPin });
+        state.pairings = res.pairings || SplitPairingService.mergePairings(state.pairings, [entry]);
+        draftParent = '';
+        draftMatchingOrders = [];
+        draftChildren = [];
+        if (inputParent) inputParent.value = '';
+        if (parentInfo) parentInfo.innerHTML = '';
+        renderDraftChildren();
+        renderExistingPairings();
+        reconcileScansAndOrders();
+        renderAll();
+        AudioFeedback.success();
+        showMsg(`✅ จับคู่สำเร็จ! ${entry.parentTracking} → ${entry.childTrackings.length} กล่อง (ซิงค์ไปมือถือจุดโหลดทุกเครื่องแล้ว)`);
       });
     }
   }

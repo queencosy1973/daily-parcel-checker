@@ -155,11 +155,11 @@ const FastScanAudio = (function () {
     } catch (e) {}
   }
 
-  function playCancelledAlarm() {
+  function playCancelledAlarm(customVoiceText) {
     stopSiren();
     fireSirenPulse();
     vibrate([400, 100, 400, 100, 600]);
-    speakThai('หยุด! ออเดอร์ยกเลิกแล้ว ห้ามขึ้นรถ!', { rate: 1.05, pitch: 1.05, volume: 1.0 });
+    speakThai(customVoiceText || 'หยุด! ออเดอร์ยกเลิกแล้ว ห้ามขึ้นรถ!', { rate: 1.05, pitch: 1.05, volume: 1.0 });
 
     // Repeat siren pulse up to 4 times until dismissed
     let count = 0;
