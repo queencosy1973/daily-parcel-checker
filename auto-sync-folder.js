@@ -213,11 +213,93 @@ function resolveColumnIndices(headerRow) {
   const idxPacker = findExactOrInc(['ผู้แพ็ค', 'คนแพ็ค', 'packer', 'พนักงานแพ็ค', 'ผู้รับผิดชอบ']);
   const idxNotes = findExactOrInc(['หมายเหตุ', 'note', 'notes', 'remark', 'ข้อความจากผู้ซื้อ', 'buyer message', 'comment']);
   const idxStatus = findExactOrInc(['สถานะการยกเลิก/คืนสินค้า', 'cancelation/return type', 'สถานะคำสั่งซื้อ', 'order status', 'สถานะ', 'status'], ['substatus']);
+  const idxOrderType = findExactOrInc(['normal or pre order', 'normal or pre-order', 'ประเภทคำสั่งซื้อ', 'order type']);
 
-  return { idxOrder, idxTrack, idxDate, idxSku, idxVariation, idxQty, idxCarrier, idxPacker, idxNotes, idxStatus };
+  return { idxOrder, idxTrack, idxDate, idxSku, idxVariation, idxQty, idxCarrier, idxPacker, idxNotes, idxStatus, idxOrderType };
+}
+
+function detectPlatformFromFile(fileName, orderId, carrier) {
+  const fn = String(fileName || '').toLowerCase();
+  if (fn.includes('shopee')) return 'Shopee';
+  if (fn.includes('tiktok')) return 'TikTok Shop';
+  if (fn.includes('lazada')) return 'Lazada';
+  if (/^26\d{4}[A-Z0-9]{6,}$/i.test(String(orderId || ''))) return 'Shopee';
+  if (/^58\d{14,}$/.test(String(orderId || ''))) return 'TikTok Shop';
+  if (String(carrier || '').includes('SPX')) return 'Shopee';
+  return 'TikTok Shop';
+}
+
+function extractOrderRow(row, r, colIndices, targetDate, now, fileName) {
+  if (!row) return null;
+
+  let rawOrder = colIndices.idxOrder !== -1 && row[colIndices.idxOrder] !== undefined ? String(row[colIndices.idxOrder] || '').trim().replace(/^[\/'"]+|[\/'"]+$/g, '') : '';
+  let rawTrack = colIndices.idxTrack !== -1 && row[colIndices.idxTrack] !== undefined ? String(row[colIndices.idxTrack] || '').trim().replace(/^[\/'"]+|[\/'"]+$/g, '') : '';
+  let rawSku = colIndices.idxSku !== -1 && row[colIndices.idxSku] !== undefined ? String(row[colIndices.idxSku] || '').trim() : '';
+  let rawVariation = colIndices.idxVariation !== -1 && row[colIndices.idxVariation] !== undefined ? String(row[colIndices.idxVariation] || '').trim() : '';
+  let rawCarrier = colIndices.idxCarrier !== -1 && row[colIndices.idxCarrier] !== undefined ? String(row[colIndices.idxCarrier] || '').trim() : '';
+  let rawPacker = colIndices.idxPacker !== -1 && row[colIndices.idxPacker] !== undefined ? String(row[colIndices.idxPacker] || '').trim() : '';
+  let rawNotes = colIndices.idxNotes !== -1 && row[colIndices.idxNotes] !== undefined ? String(row[colIndices.idxNotes] || '').trim() : '';
+  let rawStatus = colIndices.idxStatus !== -1 && row[colIndices.idxStatus] !== undefined ? String(row[colIndices.idxStatus] || '').trim() : '';
+  let rawOrderType = colIndices.idxOrderType !== -1 && row[colIndices.idxOrderType] !== undefined ? String(row[colIndices.idxOrderType] || '').trim() : '';
+
+  if (!rawOrder && !rawTrack && !rawSku) return null;
+
+  const lowerOrder = rawOrder.toLowerCase();
+  const lowerTrack = rawTrack.toLowerCase();
+  const lowerSku = rawSku.toLowerCase();
+  if (
+    lowerOrder.includes('unique order id') ||
+    lowerOrder.includes('platform unique') ||
+    lowerOrder.includes('order id.') ||
+    lowerOrder === 'order id' ||
+    lowerTrack.includes("the order's tracking") ||
+    lowerTrack.includes('tracking number.') ||
+    lowerTrack === 'tracking id' ||
+    lowerSku.includes('seller sku input') ||
+    (lowerSku.includes('sku id') && lowerOrder.includes('order'))
+  ) {
+    return null;
+  }
+
+  let finalSku = rawSku;
+  if (rawVariation && finalSku && !finalSku.includes(rawVariation)) {
+    finalSku = `${finalSku} [${rawVariation}]`;
+  } else if (rawVariation && !finalSku) {
+    finalSku = rawVariation;
+  }
+  if (!finalSku) finalSku = 'โซฟา/เก้าอี้สตูล';
+
+  let qty = 1;
+  if (colIndices.idxQty !== -1 && row[colIndices.idxQty] !== undefined && row[colIndices.idxQty] !== '') {
+    const num = parseInt(String(row[colIndices.idxQty]).replace(/[^0-9]/g, ''), 10);
+    if (!isNaN(num) && num > 0) qty = num;
+  }
+
+  const carrier = detectCarrier(rawTrack, rawCarrier);
+  const cleanTrk = normalizeTracking(rawTrack);
+  const platform = detectPlatformFromFile(fileName, rawOrder, carrier);
+  const isCancelled = Boolean(rawStatus && (rawStatus.includes('ยกเลิก') || rawStatus.toLowerCase().includes('cancel') || rawStatus.toLowerCase().includes('void')));
+
+  return {
+    id: 'ORD-' + now + '-' + Math.random().toString(36).substring(2, 7) + '-' + r,
+    shipDate: targetDate,
+    orderId: rawOrder,
+    trackingId: rawTrack,
+    cleanTracking: cleanTrk,
+    sku: finalSku,
+    qty: qty,
+    carrier: carrier,
+    platform: platform,
+    orderType: rawOrderType || (String(fileName || '').includes('พรี') ? 'Pre-order' : 'Normal'),
+    packer: rawPacker || 'ทีมแพ็ค',
+    notes: rawNotes || '',
+    orderStatus: rawStatus || '',
+    isCancelled: isCancelled
+  };
 }
 
 function parseExcelFile(filePath, targetDate) {
+  const fileName = path.basename(filePath);
   const buf = fs.readFileSync(filePath);
   const wb = XLSX.read(buf, { type: 'buffer', cellStyles: true });
   let sheetName = wb.SheetNames.find((s) =>
@@ -228,8 +310,16 @@ function parseExcelFile(filePath, targetDate) {
   const allRows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
   const rowProps = ws['!rows'] || [];
 
-  // Skip rows hidden by Excel Filter
-  const rows = allRows.filter((r, idx) => !(rowProps[idx] && rowProps[idx].hidden));
+  // Separate visible rows (active daily plan) vs hidden rows (Pre-order / backlog Master Pool)
+  const rows = [];
+  const hiddenRawRows = [];
+  allRows.forEach((r, idx) => {
+    if (rowProps[idx] && rowProps[idx].hidden) {
+      hiddenRawRows.push({ row: r, origIdx: idx });
+    } else {
+      rows.push(r);
+    }
+  });
 
   let headerRowIdx = -1;
   let colIndices = null;
@@ -256,77 +346,41 @@ function parseExcelFile(filePath, targetDate) {
   if (!colIndices && rows.length > 0) {
     colIndices = inferColumnIndicesFromData(rows[0]);
   }
-  if (!colIndices) return { totalRawRows: allRows.length, hiddenRows: allRows.length - rows.length, parsedOrders: [] };
+  if (!colIndices) return { totalRawRows: allRows.length, hiddenRows: hiddenRawRows.length, parsedOrders: [], hiddenPoolOrders: [] };
 
   const dataStartRow = headerRowIdx !== -1 ? headerRowIdx + 1 : 0;
   const result = [];
+  const hiddenPoolOrders = [];
   const now = Date.now();
 
   for (let r = dataStartRow; r < rows.length; r++) {
-    const row = rows[r];
-    if (!row) continue;
-
-    let rawOrder = colIndices.idxOrder !== -1 && row[colIndices.idxOrder] !== undefined ? String(row[colIndices.idxOrder] || '').trim().replace(/^[\/'"]+|[\/'"]+$/g, '') : '';
-    let rawTrack = colIndices.idxTrack !== -1 && row[colIndices.idxTrack] !== undefined ? String(row[colIndices.idxTrack] || '').trim().replace(/^[\/'"]+|[\/'"]+$/g, '') : '';
-    let rawSku = colIndices.idxSku !== -1 && row[colIndices.idxSku] !== undefined ? String(row[colIndices.idxSku] || '').trim() : '';
-    let rawVariation = colIndices.idxVariation !== -1 && row[colIndices.idxVariation] !== undefined ? String(row[colIndices.idxVariation] || '').trim() : '';
-    let rawCarrier = colIndices.idxCarrier !== -1 && row[colIndices.idxCarrier] !== undefined ? String(row[colIndices.idxCarrier] || '').trim() : '';
-    let rawPacker = colIndices.idxPacker !== -1 && row[colIndices.idxPacker] !== undefined ? String(row[colIndices.idxPacker] || '').trim() : '';
-    let rawNotes = colIndices.idxNotes !== -1 && row[colIndices.idxNotes] !== undefined ? String(row[colIndices.idxNotes] || '').trim() : '';
-    let rawStatus = colIndices.idxStatus !== -1 && row[colIndices.idxStatus] !== undefined ? String(row[colIndices.idxStatus] || '').trim() : '';
-
-    if (!rawOrder && !rawTrack && !rawSku) continue;
-
-    const lowerOrder = rawOrder.toLowerCase();
-    const lowerTrack = rawTrack.toLowerCase();
-    const lowerSku = rawSku.toLowerCase();
-    if (
-      lowerOrder.includes('unique order id') ||
-      lowerOrder.includes('platform unique') ||
-      lowerOrder.includes('order id.') ||
-      lowerTrack.includes("the order's tracking") ||
-      lowerTrack.includes('tracking number.') ||
-      lowerSku.includes('seller sku input') ||
-      (lowerSku.includes('sku id') && lowerOrder.includes('order'))
-    ) {
-      continue;
-    }
-
-    let finalSku = rawSku;
-    if (rawVariation && finalSku && !finalSku.includes(rawVariation)) {
-      finalSku = `${finalSku} [${rawVariation}]`;
-    } else if (rawVariation && !finalSku) {
-      finalSku = rawVariation;
-    }
-    if (!finalSku) finalSku = 'โซฟา/เก้าอี้สตูล';
-
-    let qty = 1;
-    if (colIndices.idxQty !== -1 && row[colIndices.idxQty] !== undefined && row[colIndices.idxQty] !== '') {
-      const num = parseInt(String(row[colIndices.idxQty]).replace(/[^0-9]/g, ''), 10);
-      if (!isNaN(num) && num > 0) qty = num;
-    }
-
-    const carrier = detectCarrier(rawTrack, rawCarrier);
-    const cleanTrk = normalizeTracking(rawTrack);
-    const isCancelled = Boolean(rawStatus && (rawStatus.includes('ยกเลิก') || rawStatus.toLowerCase().includes('cancel') || rawStatus.toLowerCase().includes('void')));
-
-    result.push({
-      id: 'ORD-' + now + '-' + Math.random().toString(36).substring(2, 7) + '-' + r,
-      shipDate: targetDate,
-      orderId: rawOrder,
-      trackingId: rawTrack,
-      cleanTracking: cleanTrk,
-      sku: finalSku,
-      qty: qty,
-      carrier: carrier,
-      packer: rawPacker || 'ทีมแพ็ค',
-      notes: rawNotes || '',
-      orderStatus: rawStatus || '',
-      isCancelled: isCancelled
-    });
+    const ord = extractOrderRow(rows[r], r, colIndices, targetDate, now, fileName);
+    if (ord) result.push(ord);
   }
 
-  return { totalRawRows: allRows.length, hiddenRows: allRows.length - rows.length, parsedOrders: result };
+  // Parse hidden rows into Master Pre-order Lookup Pool (NEVER added to daily target count!)
+  for (let h = 0; h < hiddenRawRows.length; h++) {
+    const { row, origIdx } = hiddenRawRows[h];
+    const ord = extractOrderRow(row, origIdx, colIndices, targetDate, now, fileName);
+    if (ord && (ord.cleanTracking || ord.orderId)) {
+      hiddenPoolOrders.push({
+        trackingId: ord.trackingId,
+        cleanTracking: ord.cleanTracking,
+        orderId: ord.orderId,
+        sku: ord.sku,
+        qty: ord.qty,
+        carrier: ord.carrier,
+        platform: ord.platform,
+        orderType: ord.orderType || 'Pre-order',
+        orderStatus: ord.orderStatus,
+        isCancelled: ord.isCancelled,
+        sourceDate: targetDate,
+        updatedAt: new Date().toISOString()
+      });
+    }
+  }
+
+  return { totalRawRows: allRows.length, hiddenRows: hiddenRawRows.length, parsedOrders: result, hiddenPoolOrders };
 }
 
 function mergeAndDeduplicateOrders(baseOrders, incomingOrders, targetDate) {
@@ -472,6 +526,7 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, m
   if (files.length === 0) return null;
 
   let folderOrders = [];
+  const dayHiddenPool = [];
   const fileSummaries = [];
 
   for (const f of files) {
@@ -480,10 +535,14 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, m
       const parsed = parseExcelFile(fullPath, targetDate);
       const merged = mergeAndDeduplicateOrders(folderOrders, parsed.parsedOrders, targetDate);
       folderOrders = merged.orders;
+      if (Array.isArray(parsed.hiddenPoolOrders) && parsed.hiddenPoolOrders.length > 0) {
+        dayHiddenPool.push(...parsed.hiddenPoolOrders);
+      }
       fileSummaries.push({
         file: f,
         orders: parsed.parsedOrders.length,
-        hiddenSkipped: parsed.hiddenRows
+        hiddenSkipped: parsed.hiddenRows,
+        hiddenPoolCount: (parsed.hiddenPoolOrders || []).length
       });
     } catch (err) {
       console.warn(`  ⚠️ อ่านไฟล์ ${f} ไม่สำเร็จ:`, err.message);
@@ -537,6 +596,23 @@ async function syncDayFolder(dayFolderPath, targetDate, replaceBloated = true, m
     finalOrdersCount: finalOrders.length,
     dispatchedOrdersCount,
     scansCount: existingScans.length,
+    poolOrders: [
+      ...finalOrders.map((o) => ({
+        trackingId: o.trackingId,
+        cleanTracking: o.cleanTracking,
+        orderId: o.orderId,
+        sku: o.sku,
+        qty: o.qty,
+        carrier: o.carrier,
+        platform: o.platform || '',
+        orderType: o.orderType || 'Normal',
+        orderStatus: o.orderStatus || '',
+        isCancelled: Boolean(o.isCancelled),
+        sourceDate: targetDate,
+        updatedAt: new Date().toISOString()
+      })),
+      ...dayHiddenPool
+    ],
     synced: ok
   };
 }
@@ -601,6 +677,7 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
 
   const entries = fs.readdirSync(monthPath).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   const results = [];
+  const monthPoolOrders = [];
 
   for (const entry of entries) {
     const dayNum = parseInt(entry, 10);
@@ -611,11 +688,29 @@ async function syncMonthFolder(baseDir, monthFolderName, replaceBloated = true) 
     const res = await syncDayFolder(dayPath, targetDate, replaceBloated, monthScanMap, pairingLookup);
     if (res) {
       results.push(res);
+      if (Array.isArray(res.poolOrders)) {
+        monthPoolOrders.push(...res.poolOrders);
+      }
       console.log(`✅ วันที่ ${res.date} (${res.filesCount} ไฟล์): นำเข้าสำเร็จ ${res.finalOrdersCount} ออเดอร์ (จับคู่สแกนแล้ว: ${res.dispatchedOrdersCount}/${res.finalOrdersCount} กล่อง)`);
       res.fileSummaries.forEach((fsItem) => {
-        const hiddenNote = fsItem.hiddenSkipped > 0 ? ` [ข้ามแถวที่ซ่อนใน Filter ${fsItem.hiddenSkipped} แถว]` : '';
+        const hiddenNote = fsItem.hiddenSkipped > 0 ? ` [ข้ามแถว Filter ${fsItem.hiddenSkipped} แถว -> เก็บเข้าคลัง Pre-order ${fsItem.hiddenPoolCount || 0} รายการ]` : '';
         console.log(`   └─ 📄 ${fsItem.file}: ${fsItem.orders} รายการ${hiddenNote}`);
       });
+    }
+  }
+
+  // Push Master Pre-order & Backlog Lookup Pool to Cloud (for Fast Scan & Weekly Audit)
+  if (monthPoolOrders.length > 0 && typeof SyncService.pushMasterPool === 'function') {
+    const poolRes = await SyncService.pushMasterPool(monthPoolOrders, 'Folder Auto-Sync');
+    if (poolRes && poolRes.ok) {
+      console.log(`🧠 อัปเดตคลังกลาง Pre-order Pool สำเร็จ! รวม ${(poolRes.pool || []).length} เลขพัสดุพร้อมจับคู่ทันทีใน Fast Scan & รายสัปดาห์`);
+    }
+    const cancelledFromPool = monthPoolOrders.filter((p) => p.isCancelled && (p.cleanTracking || p.orderId));
+    if (cancelledFromPool.length > 0 && typeof SyncService.pushCancelBlacklist === 'function') {
+      const blRes = await SyncService.pushCancelBlacklist(cancelledFromPool, 'Folder Auto-Sync');
+      if (blRes && blRes.ok) {
+        console.log(`🛡️ อัปเดต Blacklist ออเดอร์ยกเลิกจากไฟล์เข้า Cloud แล้ว (${cancelledFromPool.length} รายการ)`);
+      }
     }
   }
 

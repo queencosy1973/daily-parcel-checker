@@ -12,14 +12,19 @@
   // Application State
   const state = {
     activeTab: 'tab-summary',
-    viewMode: 'day', // 'day' or 'month'
+    viewMode: 'day', // 'day', 'week', or 'month'
     activeDate: getTodayString(),
+    activeWeekStart: getWeekStartString(getTodayString()), // Monday YYYY-MM-DD
     activeMonth: getTodayString().substring(0, 7), // 'YYYY-MM'
     orders: [],
     scans: [],
+    masterPool: [], // Master Pre-order & Backlog lookup pool (from hidden Excel rows)
     pairings: [],
     adminPin: '1973',
     adminUnlocked: false,
+    weeklyOrders: [],
+    weeklyScans: [],
+    weeklySummary: null,
     monthlyOrders: [], // consolidated deduplicated monthly orders with dispatch info
     monthlyScans: [],  // all monthly scans
     scannerName: 'เจ้าหน้าที่คลัง',
@@ -40,6 +45,31 @@
 
   function getThisMonthString() {
     return getTodayString().substring(0, 7);
+  }
+
+  function addDaysToDateString(isoStr, days) {
+    const parts = (isoStr || getTodayString()).split('-').map(Number);
+    const d = new Date(parts[0], (parts[1] || 1) - 1, (parts[2] || 1) + days);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function getWeekStartString(isoStr) {
+    const parts = (isoStr || getTodayString()).split('-').map(Number);
+    const d = new Date(parts[0], (parts[1] || 1) - 1, parts[2] || 1);
+    const day = d.getDay(); // 0=Sun, 1=Mon..6=Sat
+    const diff = day === 0 ? -6 : (1 - day); // Snap to Monday
+    d.setDate(d.getDate() + diff);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function formatThaiWeekRange(mondayIso) {
+    const start = mondayIso || getWeekStartString(getTodayString());
+    const end = addDaysToDateString(start, 6);
+    const sp = start.split('-').map(Number);
+    const ep = end.split('-').map(Number);
+    const sTxt = `${sp[2]} ${THAI_MONTHS_SHORT[sp[1] - 1] || ''}`;
+    const eTxt = `${ep[2]} ${THAI_MONTHS_SHORT[ep[1] - 1] || ''} ${ep[0] + 543}`;
+    return `จ. ${sTxt} – อา. ${eTxt}`;
   }
 
   function formatThaiMonth(ym) {
@@ -267,17 +297,14 @@
       }
     });
 
-    // Ensure correct summary sub-view (daily vs monthly) is shown when on tab-summary
+    // Ensure correct summary sub-view (daily vs weekly vs monthly) is shown when on tab-summary
     if (tabId === 'tab-summary') {
       const summaryDaily = $('summary-daily-view');
+      const summaryWeekly = $('summary-weekly-view');
       const summaryMonthly = $('summary-monthly-view');
-      if (state.viewMode === 'month') {
-        if (summaryDaily) summaryDaily.classList.add('hidden');
-        if (summaryMonthly) summaryMonthly.classList.remove('hidden');
-      } else {
-        if (summaryDaily) summaryDaily.classList.remove('hidden');
-        if (summaryMonthly) summaryMonthly.classList.add('hidden');
-      }
+      if (summaryDaily) summaryDaily.classList.toggle('hidden', state.viewMode !== 'day');
+      if (summaryWeekly) summaryWeekly.classList.toggle('hidden', state.viewMode !== 'week');
+      if (summaryMonthly) summaryMonthly.classList.toggle('hidden', state.viewMode !== 'month');
     }
 
     // Focus Gun Input if on scan tab
@@ -389,14 +416,56 @@
     }
 
     const btnModeDay = $('btn-mode-day');
+    const btnModeWeek = $('btn-mode-week');
     const btnModeMonth = $('btn-mode-month');
 
     if (btnModeDay) {
       btnModeDay.addEventListener('click', () => switchViewMode('day'));
     }
+    if (btnModeWeek) {
+      btnModeWeek.addEventListener('click', () => switchViewMode('week'));
+    }
     if (btnModeMonth) {
       btnModeMonth.addEventListener('click', () => switchViewMode('month'));
     }
+
+    setupWeekControls();
+  }
+
+  function updateWeekBadge() {
+    if ($('selected-week-start')) $('selected-week-start').value = state.activeWeekStart;
+    if ($('selected-week-label')) $('selected-week-label').textContent = formatThaiWeekRange(state.activeWeekStart);
+  }
+
+  function setupWeekControls() {
+    updateWeekBadge();
+    const weekInput = $('selected-week-start');
+    if (weekInput) {
+      weekInput.addEventListener('change', (e) => {
+        state.activeWeekStart = getWeekStartString(e.target.value || getTodayString());
+        updateWeekBadge();
+        loadAndRenderWeeklyData();
+      });
+    }
+    $('btn-prev-week')?.addEventListener('click', () => {
+      state.activeWeekStart = addDaysToDateString(state.activeWeekStart, -7);
+      updateWeekBadge();
+      loadAndRenderWeeklyData();
+    });
+    $('btn-next-week')?.addEventListener('click', () => {
+      state.activeWeekStart = addDaysToDateString(state.activeWeekStart, 7);
+      updateWeekBadge();
+      loadAndRenderWeeklyData();
+    });
+    $('btn-this-week')?.addEventListener('click', () => {
+      state.activeWeekStart = getWeekStartString(getTodayString());
+      updateWeekBadge();
+      loadAndRenderWeeklyData();
+    });
+    $('btn-weekly-export-quick')?.addEventListener('click', () => exportWeeklyToExcel());
+    $('card-weekly-planned')?.addEventListener('click', () => jumpToDailyOrdersFilter('all'));
+    $('card-weekly-matched')?.addEventListener('click', () => jumpToDailyOrdersFilter('scanned'));
+    $('card-weekly-backlog')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
   }
 
   function switchViewMode(mode) {
@@ -404,72 +473,53 @@
     state.viewMode = mode;
 
     const btnDay = $('btn-mode-day');
+    const btnWeek = $('btn-mode-week');
     const btnMonth = $('btn-mode-month');
     const containerDaily = $('container-date-daily');
+    const containerWeekly = $('container-date-weekly');
     const containerMonthly = $('container-date-monthly');
     const summaryDaily = $('summary-daily-view');
+    const summaryWeekly = $('summary-weekly-view');
     const summaryMonthly = $('summary-monthly-view');
     const thOrderDate = $('th-order-date');
     const thScanDate = $('th-scan-date');
     const btnExport = $('btn-export-excel');
 
+    const inactiveCls = 'px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5 cursor-pointer';
+    if (btnDay) btnDay.className = mode === 'day' ? 'px-2.5 py-1 rounded-lg bg-white text-emerald-800 shadow-2xs transition flex items-center gap-1.5 cursor-pointer' : inactiveCls;
+    if (btnWeek) btnWeek.className = mode === 'week' ? 'px-2.5 py-1 rounded-lg bg-white text-teal-800 shadow-2xs transition flex items-center gap-1.5 cursor-pointer' : inactiveCls;
+    if (btnMonth) btnMonth.className = mode === 'month' ? 'px-2.5 py-1 rounded-lg bg-white text-indigo-800 shadow-2xs transition flex items-center gap-1.5 cursor-pointer' : inactiveCls;
+
+    if (containerDaily) containerDaily.classList.toggle('hidden', mode !== 'day');
+    if (containerWeekly) containerWeekly.classList.toggle('hidden', mode !== 'week');
+    if (containerMonthly) containerMonthly.classList.toggle('hidden', mode !== 'month');
+    if (summaryDaily) summaryDaily.classList.toggle('hidden', mode !== 'day');
+    if (summaryWeekly) summaryWeekly.classList.toggle('hidden', mode !== 'week');
+    if (summaryMonthly) summaryMonthly.classList.toggle('hidden', mode !== 'month');
+
+    const showDateCols = mode === 'week' || mode === 'month';
+    if (thOrderDate) thOrderDate.classList.toggle('hidden', !showDateCols);
+    if (thScanDate) thScanDate.classList.toggle('hidden', !showDateCols);
+
+    const tabSummary = document.querySelector('.tab-button[data-tab="tab-summary"]');
+    const tabOrders = document.querySelector('.tab-button[data-tab="tab-orders"]');
+
     if (mode === 'day') {
-      if (btnDay) {
-        btnDay.className = 'px-2.5 py-1 rounded-lg bg-white text-emerald-800 shadow-2xs transition flex items-center gap-1.5 cursor-pointer';
-      }
-      if (btnMonth) {
-        btnMonth.className = 'px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5 cursor-pointer';
-      }
-      if (containerDaily) containerDaily.classList.remove('hidden');
-      if (containerMonthly) containerMonthly.classList.add('hidden');
-      if (summaryDaily) summaryDaily.classList.remove('hidden');
-      if (summaryMonthly) summaryMonthly.classList.add('hidden');
-      if (thOrderDate) thOrderDate.classList.add('hidden');
-      if (thScanDate) thScanDate.classList.add('hidden');
-
-      if (btnExport) {
-        btnExport.innerHTML = '<i data-lucide="download" class="w-3.5 h-3.5"></i> ส่งออก Excel';
-      }
-
-      const tabSummary = document.querySelector('.tab-button[data-tab="tab-summary"]');
-      if (tabSummary) {
-        tabSummary.innerHTML = '<i data-lucide="layout-dashboard" class="w-4 h-4 text-emerald-600"></i> แท็บ 1: สรุปรายวัน (KPIs)';
-      }
-      const tabOrders = document.querySelector('.tab-button[data-tab="tab-orders"]');
-      if (tabOrders) {
-        tabOrders.innerHTML = '<i data-lucide="package" class="w-4 h-4 text-blue-600"></i> แท็บ 2: รายการที่ต้องส่ง (คำสั่งซื้อ)';
-      }
-
+      if (btnExport) btnExport.innerHTML = '<i data-lucide="download" class="w-3.5 h-3.5"></i> ส่งออก Excel';
+      if (tabSummary) tabSummary.innerHTML = '<i data-lucide="layout-dashboard" class="w-4 h-4 text-emerald-600"></i> แท็บ 1: สรุปรายวัน (KPIs)';
+      if (tabOrders) tabOrders.innerHTML = '<i data-lucide="package" class="w-4 h-4 text-blue-600"></i> แท็บ 2: รายการที่ต้องส่ง (คำสั่งซื้อ)';
       renderAll();
       syncWithCloud(false);
+    } else if (mode === 'week') {
+      if (btnExport) btnExport.innerHTML = '<i data-lucide="download" class="w-3.5 h-3.5"></i> ส่งออก Excel รายสัปดาห์';
+      if (tabSummary) tabSummary.innerHTML = '<i data-lucide="layout-dashboard" class="w-4 h-4 text-teal-600"></i> แท็บ 1: สรุปรายสัปดาห์ (Weekly Audit)';
+      if (tabOrders) tabOrders.innerHTML = '<i data-lucide="package" class="w-4 h-4 text-teal-600"></i> แท็บ 2: ออเดอร์ทั้งสัปดาห์ & ค้างส่ง';
+      updateWeekBadge();
+      loadAndRenderWeeklyData();
     } else {
-      // Month mode
-      if (btnMonth) {
-        btnMonth.className = 'px-2.5 py-1 rounded-lg bg-white text-indigo-800 shadow-2xs transition flex items-center gap-1.5 cursor-pointer';
-      }
-      if (btnDay) {
-        btnDay.className = 'px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5 cursor-pointer';
-      }
-      if (containerDaily) containerDaily.classList.add('hidden');
-      if (containerMonthly) containerMonthly.classList.remove('hidden');
-      if (summaryDaily) summaryDaily.classList.add('hidden');
-      if (summaryMonthly) summaryMonthly.classList.remove('hidden');
-      if (thOrderDate) thOrderDate.classList.remove('hidden');
-      if (thScanDate) thScanDate.classList.remove('hidden');
-
-      if (btnExport) {
-        btnExport.innerHTML = '<i data-lucide="download" class="w-3.5 h-3.5"></i> ส่งออก Excel รายเดือน';
-      }
-
-      const tabSummary = document.querySelector('.tab-button[data-tab="tab-summary"]');
-      if (tabSummary) {
-        tabSummary.innerHTML = '<i data-lucide="layout-dashboard" class="w-4 h-4 text-indigo-600"></i> แท็บ 1: สรุปรายเดือน (Monthly KPIs)';
-      }
-      const tabOrders = document.querySelector('.tab-button[data-tab="tab-orders"]');
-      if (tabOrders) {
-        tabOrders.innerHTML = '<i data-lucide="package" class="w-4 h-4 text-indigo-600"></i> แท็บ 2: ออเดอร์ทั้งเดือน & Backlog';
-      }
-
+      if (btnExport) btnExport.innerHTML = '<i data-lucide="download" class="w-3.5 h-3.5"></i> ส่งออก Excel รายเดือน';
+      if (tabSummary) tabSummary.innerHTML = '<i data-lucide="layout-dashboard" class="w-4 h-4 text-indigo-600"></i> แท็บ 1: สรุปรายเดือน (Monthly KPIs)';
+      if (tabOrders) tabOrders.innerHTML = '<i data-lucide="package" class="w-4 h-4 text-indigo-600"></i> แท็บ 2: ออเดอร์ทั้งเดือน & Backlog';
       loadAndRenderMonthlyData();
     }
 
@@ -850,7 +900,28 @@
       };
     }
 
-    // 3. Fallback: pending orders
+    // 3. Fallback: Check Master Pre-order & Backlog Pool (ahead-of-schedule stock dispatch)
+    if (clean && Array.isArray(state.masterPool) && state.masterPool.length > 0) {
+      const poolHit = state.masterPool.find((p) =>
+        p && (p.cleanTracking === clean || (p.orderId && (p.orderId === raw || normalizeTracking(p.orderId) === clean)))
+      );
+      if (poolHit) {
+        if (poolHit.isCancelled || (poolHit.orderStatus && (poolHit.orderStatus.includes('ยกเลิก') || poolHit.orderStatus.toLowerCase().includes('cancel')))) {
+          return {
+            result: 'ลูกค้ายกเลิกคำสั่งซื้อ',
+            order: poolHit,
+            statusType: 'cancelled'
+          };
+        }
+        return {
+          result: 'พบในคลัง Pre-order (ส่งล่วงหน้า)',
+          order: poolHit,
+          statusType: 'matched'
+        };
+      }
+    }
+
+    // 4. Fallback: pending orders
     return {
       result: 'รอนำเข้าออเดอร์',
       order: null,
@@ -1585,15 +1656,19 @@
       nextDateObj.setDate(nextDateObj.getDate() + 1);
       const nextDate = formatDate(nextDateObj);
 
-      const [cloudData, nextDayData, cloudPairings] = await Promise.all([
+      const [cloudData, nextDayData, cloudPairings, cloudMasterPool] = await Promise.all([
         SyncService.fetchCloudData(targetDate),
         SyncService.fetchCloudData(nextDate).catch(() => null),
-        typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings().catch(() => null) : Promise.resolve(null)
+        typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings().catch(() => null) : Promise.resolve(null),
+        typeof SyncService.fetchMasterPool === 'function' ? SyncService.fetchMasterPool().catch(() => []) : Promise.resolve([])
       ]);
 
       if (cloudPairings && Array.isArray(cloudPairings.pairings)) {
         state.pairings = cloudPairings.pairings;
         if (cloudPairings.adminPin) state.adminPin = cloudPairings.adminPin;
+      }
+      if (Array.isArray(cloudMasterPool) && cloudMasterPool.length > 0) {
+        state.masterPool = cloudMasterPool;
       }
 
       const mergeCloudScans = (scansList, fallbackDate) => {
@@ -1872,6 +1947,8 @@
     updateDateBadge();
     if (state.viewMode === 'month') {
       loadAndRenderMonthlyData();
+    } else if (state.viewMode === 'week') {
+      loadAndRenderWeeklyData();
     } else {
       renderKPIs();
       renderOrdersTable();
@@ -2194,6 +2271,489 @@
     });
 
     lucide.createIcons();
+  }
+
+  // =========================================================================
+  // WEEKLY AUDIT ENGINE (ACTUAL SHIPPED vs WEEKLY PLAN + CROSS-WEEK ±14d + MASTER POOL)
+  // =========================================================================
+  let isFetchingWeeklyData = false;
+
+  async function loadAndRenderWeeklyData() {
+    if (isFetchingWeeklyData) return;
+    isFetchingWeeklyData = true;
+
+    const weekStart = state.activeWeekStart || getWeekStartString(getTodayString());
+    const weekEnd = addDaysToDateString(weekStart, 6);
+    const weekDays = [];
+    for (let i = 0; i < 7; i++) weekDays.push(addDaysToDateString(weekStart, i));
+    const weekDaySet = new Set(weekDays);
+
+    // Fetch ±14 days around the week so cross-week shipments (early/late) are always resolved accurately!
+    const fetchStart = addDaysToDateString(weekStart, -14);
+    const fetchEnd = addDaysToDateString(weekEnd, 14);
+
+    const tbody = $('weekly-daily-breakdown-body');
+    if (tbody) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="8" class="py-10 text-center text-slate-400">
+            <div class="inline-flex items-center gap-2">
+              <i data-lucide="loader-2" class="w-5 h-5 text-teal-600 animate-spin"></i>
+              <span>กำลังรวบรวมข้อมูลรายสัปดาห์ (${formatThaiWeekRange(weekStart)}) + คลัง Pre-order และออเดอร์ข้ามสัปดาห์...</span>
+            </div>
+          </td>
+        </tr>
+      `;
+      lucide.createIcons();
+    }
+
+    try {
+      const [windowBatches, cloudMasterPool, cloudPairings] = await Promise.all([
+        typeof SyncService.fetchDateRangeCloudData === 'function'
+          ? SyncService.fetchDateRangeCloudData(fetchStart, fetchEnd).catch(() => [])
+          : Promise.resolve([]),
+        typeof SyncService.fetchMasterPool === 'function'
+          ? SyncService.fetchMasterPool().catch(() => [])
+          : Promise.resolve([]),
+        typeof SyncService.fetchSplitPairings === 'function'
+          ? SyncService.fetchSplitPairings().catch(() => ({ pairings: [] }))
+          : Promise.resolve({ pairings: [] })
+      ]);
+
+      if (Array.isArray(cloudMasterPool) && cloudMasterPool.length > 0) {
+        state.masterPool = cloudMasterPool;
+      }
+      if (cloudPairings && Array.isArray(cloudPairings.pairings)) {
+        state.pairings = cloudPairings.pairings;
+      }
+
+      const pairingLookup = (typeof SplitPairingService !== 'undefined' && SplitPairingService.buildPairingLookup)
+        ? SplitPairingService.buildPairingLookup(state.pairings || [])
+        : { childToPairing: new Map(), parentToPairing: new Map() };
+
+      // 1. Build Master Pool lookup map
+      const masterPoolMap = new Map();
+      (state.masterPool || []).forEach((p) => {
+        if (!p) return;
+        const clean = p.cleanTracking || normalizeTracking(p.trackingId);
+        if (clean && !masterPoolMap.has(clean)) masterPoolMap.set(clean, p);
+      });
+
+      // 2. Index ALL scans across ±14 days window (for checking if weekly orders were shipped early/late)
+      const allWindowScanMap = new Map(); // cleanTracking -> { scanDate, scanTime, scanner, source }
+      const pairedScannedByParent = new Map();
+      const weekScansByDate = new Map(); // date -> unique active scans Map(cleanTrk -> scan)
+      weekDays.forEach((d) => weekScansByDate.set(d, new Map()));
+
+      const registerWindowScan = (s, fallbackDate) => {
+        if (!s || s.isPulledBack || s.isBlocked) return;
+        const clean = s.cleanTracking || normalizeTracking(s.trackingId);
+        if (!clean) return;
+        const sDate = s.scanDate || fallbackDate;
+        const info = {
+          scanDate: sDate,
+          scanTime: s.scanTime || '',
+          scanner: s.scanner || 'เจ้าหน้าที่คลัง',
+          source: s.source || '',
+          trackingId: s.trackingId || clean,
+          cleanTracking: clean,
+          matchedOrderId: s.matchedOrderId || '',
+          matchedSku: s.matchedSku || '',
+          matchedCarrier: s.matchedCarrier || ''
+        };
+        if (!allWindowScanMap.has(clean)) {
+          allWindowScanMap.set(clean, info);
+        }
+        // Admin split pairing support
+        const paired = pairingLookup.childToPairing.get(clean);
+        if (paired) {
+          if (!pairedScannedByParent.has(paired.parentTracking)) pairedScannedByParent.set(paired.parentTracking, new Set());
+          pairedScannedByParent.get(paired.parentTracking).add(clean);
+          const pInfo = pairingLookup.parentToPairing.get(paired.parentTracking);
+          if (pInfo && pInfo.childTrackings.every((ch) => pairedScannedByParent.get(paired.parentTracking).has(ch))) {
+            if (!allWindowScanMap.has(paired.parentTracking)) allWindowScanMap.set(paired.parentTracking, info);
+          }
+        }
+        // Flash sub-box support
+        if (typeof SplitPairingService !== 'undefined' && SplitPairingService.resolveFlashSubBoxCandidate) {
+          const fl = SplitPairingService.resolveFlashSubBoxCandidate(String(s.trackingId || ''), null);
+          if (fl && fl.parentTracking && !allWindowScanMap.has(fl.parentTracking)) {
+            allWindowScanMap.set(fl.parentTracking, info);
+          }
+        }
+        if (weekDaySet.has(sDate)) {
+          const dayMap = weekScansByDate.get(sDate);
+          if (!dayMap.has(clean)) dayMap.set(clean, info);
+        }
+      };
+
+      windowBatches.forEach((b) => {
+        (b.scans || []).forEach((s) => registerWindowScan(s, b.date));
+      });
+      // Merge local scans in case not pushed yet
+      (state.scans || []).forEach((s) => {
+        if (s && s.scanDate && s.scanDate >= fetchStart && s.scanDate <= fetchEnd) {
+          registerWindowScan(s, s.scanDate);
+        }
+      });
+
+      // 3. Separate Planned Orders: IN-WEEK vs CROSS-WEEK (±14 days outside this week)
+      const weekOrderMap = new Map();      // cleanTracking || orderId -> consolidated order in this week
+      const crossWeekOrderMap = new Map(); // cleanTracking -> order from other weeks
+      const plannedByDay = new Map();
+      weekDays.forEach((d) => plannedByDay.set(d, []));
+
+      windowBatches.forEach((b) => {
+        const isInWeek = weekDaySet.has(b.date);
+        (b.orders || []).forEach((o) => {
+          const clean = o.cleanTracking || normalizeTracking(o.trackingId);
+          const ordObj = {
+            ...o,
+            orderDate: o.originalShipDate || o.shipDate || b.date,
+            shipDate: o.shipDate || b.date,
+            cleanTracking: clean
+          };
+          if (isInWeek) {
+            const key = clean || o.orderId || o.id;
+            if (key && !weekOrderMap.has(key)) {
+              weekOrderMap.set(key, ordObj);
+              plannedByDay.get(b.date).push(ordObj);
+            }
+          } else if (clean && !crossWeekOrderMap.has(clean)) {
+            crossWeekOrderMap.set(clean, ordObj);
+          }
+        });
+      });
+
+      // 4. Evaluate Weekly Planned Orders against ±14-day scans
+      const consolidatedWeekOrders = Array.from(weekOrderMap.values());
+      let matchedInWeekCount = 0;
+      let matchedCrossWeekCount = 0;
+      let backlogCount = 0;
+      let cancelledCount = 0;
+      let totalPlannedQty = 0;
+
+      consolidatedWeekOrders.forEach((o) => {
+        totalPlannedQty += (parseInt(o.qty, 10) || 1);
+        const clean = o.cleanTracking;
+        const scanInfo = clean ? allWindowScanMap.get(clean) : null;
+        if (scanInfo) {
+          o.isDispatched = true;
+          o.actualScanDate = scanInfo.scanDate;
+          o.actualScanTime = scanInfo.scanTime;
+          o.dispatchedBy = scanInfo.scanner;
+          if (weekDaySet.has(scanInfo.scanDate)) {
+            matchedInWeekCount++;
+          } else {
+            matchedCrossWeekCount++;
+          }
+        } else if (o.isDispatched && o.actualScanDate) {
+          if (weekDaySet.has(o.actualScanDate)) matchedInWeekCount++;
+          else matchedCrossWeekCount++;
+        } else {
+          o.isDispatched = false;
+          o.actualScanDate = null;
+          o.actualScanTime = null;
+          if (o.isCancelled || (o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel')))) {
+            cancelledCount++;
+          } else {
+            backlogCount++;
+          }
+        }
+      });
+
+      const totalMatchedPlanned = matchedInWeekCount + matchedCrossWeekCount;
+      const totalPlannedActive = Math.max(0, consolidatedWeekOrders.length - cancelledCount);
+      const completionRate = totalPlannedActive > 0 ? Math.round((totalMatchedPlanned / totalPlannedActive) * 100) : 0;
+
+      // 5. Evaluate ACTUAL SCANS done during the 7 days of this week (Categorize every single scanned box!)
+      const weekActualScansList = [];
+      const seenWeekScanTrks = new Set();
+      let actualMatchedWeekPlan = 0;
+      let actualFromMasterPool = 0;
+      let actualFromCrossWeek = 0;
+      let actualUnlisted = 0;
+      const aheadItemsForSkuChart = [];
+
+      const dailyRows = weekDays.map((dateStr) => {
+        const dayPlanned = plannedByDay.get(dateStr) || [];
+        const dayPlannedActive = dayPlanned.filter((o) => !o.isCancelled && !(o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
+        const dayPlannedQty = dayPlannedActive.reduce((s, o) => s + (parseInt(o.qty, 10) || 1), 0);
+        const dayBacklog = dayPlannedActive.filter((o) => !o.isDispatched).length;
+
+        const dayScanMap = weekScansByDate.get(dateStr) || new Map();
+        let dayDirectPlan = 0;
+        let dayAheadOrCross = 0;
+        let dayUnlisted = 0;
+
+        dayScanMap.forEach((scan, clean) => {
+          const isDupInWeek = seenWeekScanTrks.has(clean);
+          seenWeekScanTrks.add(clean);
+
+          const paired = pairingLookup.childToPairing.get(clean);
+          const lookupKey = paired ? paired.parentTracking : clean;
+
+          let category = 'UNLISTED';
+          let resolvedOrder = null;
+
+          if (weekOrderMap.has(lookupKey)) {
+            category = 'WEEK_PLAN';
+            resolvedOrder = weekOrderMap.get(lookupKey);
+            dayDirectPlan++;
+            if (!isDupInWeek) actualMatchedWeekPlan++;
+          } else if (crossWeekOrderMap.has(lookupKey)) {
+            category = 'CROSS_WEEK';
+            resolvedOrder = crossWeekOrderMap.get(lookupKey);
+            dayAheadOrCross++;
+            if (!isDupInWeek) {
+              actualFromCrossWeek++;
+              aheadItemsForSkuChart.push({ sku: resolvedOrder.sku || 'ไม่ระบุ SKU', qty: resolvedOrder.qty || 1, type: 'ข้ามสัปดาห์', orderDate: resolvedOrder.orderDate });
+            }
+          } else if (masterPoolMap.has(lookupKey)) {
+            category = 'MASTER_POOL';
+            resolvedOrder = masterPoolMap.get(lookupKey);
+            dayAheadOrCross++;
+            if (!isDupInWeek) {
+              actualFromMasterPool++;
+              aheadItemsForSkuChart.push({ sku: resolvedOrder.sku || 'ไม่ระบุ SKU', qty: resolvedOrder.qty || 1, type: 'พรีออเดอร์ส่งล่วงหน้า', orderDate: resolvedOrder.sourceDate || '' });
+            }
+          } else {
+            dayUnlisted++;
+            if (!isDupInWeek) actualUnlisted++;
+          }
+
+          weekActualScansList.push({
+            ...scan,
+            category,
+            resolvedOrderId: resolvedOrder ? (resolvedOrder.orderId || '') : (scan.matchedOrderId || ''),
+            resolvedSku: resolvedOrder ? (resolvedOrder.sku || '') : (scan.matchedSku || ''),
+            resolvedQty: resolvedOrder ? (resolvedOrder.qty || 1) : 1,
+            resolvedCarrier: resolvedOrder ? (resolvedOrder.carrier || '') : (scan.matchedCarrier || detectCarrier(clean, '')),
+            resolvedOrderDate: resolvedOrder ? (resolvedOrder.orderDate || resolvedOrder.sourceDate || '') : ''
+          });
+        });
+
+        return {
+          date: dateStr,
+          plannedCount: dayPlannedActive.length,
+          plannedQty: dayPlannedQty,
+          actualScanned: dayScanMap.size,
+          dayDirectPlan,
+          dayAheadOrCross,
+          dayUnlisted,
+          dayBacklog
+        };
+      });
+
+      const totalActualBoxes = seenWeekScanTrks.size;
+      const totalAheadAndCross = actualFromMasterPool + actualFromCrossWeek + actualUnlisted;
+
+      state.weeklyOrders = consolidatedWeekOrders;
+      state.weeklyScans = weekActualScansList;
+      state.weeklySummary = {
+        weekStart,
+        weekEnd,
+        totalActualBoxes,
+        totalPlannedActive,
+        totalPlannedQty,
+        totalMatchedPlanned,
+        matchedInWeekCount,
+        matchedCrossWeekCount,
+        backlogCount,
+        cancelledCount,
+        completionRate,
+        actualMatchedWeekPlan,
+        actualFromMasterPool,
+        actualFromCrossWeek,
+        actualUnlisted,
+        totalAheadAndCross,
+        dailyRows
+      };
+
+      // 6. Render Weekly KPIs
+      if ($('weekly-badge-label')) $('weekly-badge-label').innerText = `${formatThaiWeekRange(weekStart)} (${weekStart} ถึง ${weekEnd})`;
+      if ($('weekly-kpi-rate')) $('weekly-kpi-rate').innerText = `${completionRate}%`;
+
+      if ($('weekly-kpi-actual')) $('weekly-kpi-actual').innerText = totalActualBoxes.toLocaleString();
+      if ($('weekly-kpi-actual-sub')) $('weekly-kpi-actual-sub').innerText = `ตรงแผน ${actualMatchedWeekPlan} + ส่งก่อน/ข้ามสัปดาห์ ${actualFromMasterPool + actualFromCrossWeek} + นอกไฟล์ ${actualUnlisted}`;
+
+      if ($('weekly-kpi-planned')) $('weekly-kpi-planned').innerText = totalPlannedActive.toLocaleString();
+      if ($('weekly-kpi-planned-sub')) $('weekly-kpi-planned-sub').innerText = `รวมสินค้า ${totalPlannedQty.toLocaleString()} ชิ้น (7 วัน)`;
+
+      if ($('weekly-kpi-matched')) $('weekly-kpi-matched').innerText = totalMatchedPlanned.toLocaleString();
+      if ($('weekly-kpi-matched-sub')) $('weekly-kpi-matched-sub').innerText = matchedCrossWeekCount > 0
+        ? `ส่งในสัปดาห์ ${matchedInWeekCount} • ส่งข้ามสัปดาห์ ${matchedCrossWeekCount}`
+        : `คิดเป็น ${completionRate}% ของแผนทั้งสัปดาห์`;
+
+      if ($('weekly-kpi-backlog')) $('weekly-kpi-backlog').innerText = backlogCount.toLocaleString();
+      if ($('weekly-kpi-backlog-sub')) $('weekly-kpi-backlog-sub').innerText = backlogCount > 0 ? 'คลิกเพื่อดูรายการที่ยังไม่ยิงขึ้นรถ →' : 'ยอดเยี่ยม! ส่งครบตามแผนทั้งสัปดาห์';
+
+      if ($('weekly-kpi-ahead')) $('weekly-kpi-ahead').innerText = totalAheadAndCross.toLocaleString();
+      if ($('weekly-kpi-ahead-sub')) $('weekly-kpi-ahead-sub').innerText = `คลังพรี ${actualFromMasterPool} • ข้ามสัปดาห์ ${actualFromCrossWeek} • ยังไม่พบไฟล์ ${actualUnlisted}`;
+
+      if ($('weekly-master-pool-badge')) {
+        $('weekly-master-pool-badge').innerText = `🧠 คลัง Pre-order พร้อมจับคู่: ${(state.masterPool || []).length.toLocaleString()} เลขพัสดุ`;
+      }
+
+      // 7. Render Tables & SKU Charts
+      renderWeeklyDailyBreakdown(dailyRows);
+      renderWeeklyAheadSkus(aheadItemsForSkuChart);
+      renderWeeklyBacklogSkus(consolidatedWeekOrders);
+
+      // 8. Sync Tab 2 Badges for Weekly Mode
+      if ($('badge-count-all')) $('badge-count-all').innerText = consolidatedWeekOrders.length.toLocaleString();
+      if ($('badge-count-qty')) $('badge-count-qty').innerText = totalPlannedQty.toLocaleString();
+      if ($('badge-count-missing')) $('badge-count-missing').innerText = backlogCount.toLocaleString();
+      if ($('badge-count-scanned')) $('badge-count-scanned').innerText = totalMatchedPlanned.toLocaleString();
+      const untrackedCount = consolidatedWeekOrders.filter((o) => !o.cleanTracking || o.isCancelled).length;
+      if ($('badge-count-untracked')) $('badge-count-untracked').innerText = untrackedCount.toLocaleString();
+
+      renderOrdersTable();
+      updateCarrierDropdown();
+    } finally {
+      isFetchingWeeklyData = false;
+      lucide.createIcons();
+    }
+  }
+
+  function renderWeeklyDailyBreakdown(dailyRows) {
+    const tbody = $('weekly-daily-breakdown-body');
+    if (!tbody) return;
+
+    const dayNames = ['จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.', 'อา.'];
+    let totPlan = 0, totPlanQty = 0, totAct = 0, totDir = 0, totAhead = 0, totUnl = 0, totBack = 0;
+
+    let html = dailyRows.map((row, idx) => {
+      totPlan += row.plannedCount;
+      totPlanQty += row.plannedQty;
+      totAct += row.actualScanned;
+      totDir += row.dayDirectPlan;
+      totAhead += row.dayAheadOrCross;
+      totUnl += row.dayUnlisted;
+      totBack += row.dayBacklog;
+
+      const isToday = row.date === getTodayString();
+      return `
+        <tr class="${isToday ? 'bg-teal-50/40' : 'hover:bg-slate-50'} transition border-b border-slate-100">
+          <td class="py-3 px-4 font-bold text-slate-800 whitespace-nowrap">
+            <span class="inline-block w-6 text-teal-700">${dayNames[idx] || ''}</span>
+            <span>${escapeHtml(formatThaiDateBadge(row.date))}</span>
+            ${isToday ? '<span class="ml-1 px-1.5 py-0.2 rounded text-[9px] font-bold bg-teal-600 text-white">วันนี้</span>' : ''}
+          </td>
+          <td class="py-3 px-3 text-center font-mono">
+            <span class="font-bold text-slate-800">${row.plannedCount}</span>
+            <span class="text-[10px] text-slate-400 ml-0.5">(${row.plannedQty} ชิ้น)</span>
+          </td>
+          <td class="py-3 px-3 text-center">
+            <span class="font-black font-mono text-sm px-2.5 py-0.5 rounded-md ${row.actualScanned > 0 ? 'bg-teal-50 text-teal-800 border border-teal-200' : 'text-slate-400'}">${row.actualScanned} กล่อง</span>
+          </td>
+          <td class="py-3 px-3 text-center font-mono font-bold text-emerald-700">${row.dayDirectPlan}</td>
+          <td class="py-3 px-3 text-center font-mono font-bold ${row.dayAheadOrCross > 0 ? 'text-sky-700' : 'text-slate-400'}">${row.dayAheadOrCross}</td>
+          <td class="py-3 px-3 text-center font-mono font-bold ${row.dayUnlisted > 0 ? 'text-amber-700' : 'text-slate-400'}">${row.dayUnlisted}</td>
+          <td class="py-3 px-3 text-center font-mono font-bold ${row.dayBacklog > 0 ? 'text-rose-600' : 'text-emerald-600'}">${row.dayBacklog}</td>
+          <td class="py-3 px-3 text-center">
+            <button class="btn-week-jump-date px-2 py-1 text-[11px] font-semibold rounded bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 transition cursor-pointer" data-date="${row.date}">
+              ดูวันนั้น →
+            </button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    html += `
+      <tr class="bg-slate-900 text-white font-bold">
+        <td class="py-3 px-4">รวมทั้งสัปดาห์ (7 วัน)</td>
+        <td class="py-3 px-3 text-center font-mono">${totPlan} <span class="text-[10px] text-slate-300 font-normal">(${totPlanQty} ชิ้น)</span></td>
+        <td class="py-3 px-3 text-center font-mono text-emerald-300 text-sm">${totAct} กล่อง</td>
+        <td class="py-3 px-3 text-center font-mono text-emerald-300">${totDir}</td>
+        <td class="py-3 px-3 text-center font-mono text-sky-300">${totAhead}</td>
+        <td class="py-3 px-3 text-center font-mono text-amber-300">${totUnl}</td>
+        <td class="py-3 px-3 text-center font-mono text-rose-300">${totBack}</td>
+        <td class="py-3 px-3 text-center text-[10px] text-slate-400">-</td>
+      </tr>
+    `;
+
+    tbody.innerHTML = html;
+
+    tbody.querySelectorAll('.btn-week-jump-date').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetDate = btn.dataset.date;
+        state.activeDate = targetDate;
+        if ($('selected-date')) $('selected-date').value = targetDate;
+        switchViewMode('day');
+        switchTab('tab-summary');
+      });
+    });
+  }
+
+  function renderWeeklyAheadSkus(aheadItems) {
+    const container = $('weekly-ahead-skus');
+    if (!container) return;
+
+    if (!aheadItems || aheadItems.length === 0) {
+      container.innerHTML = '<div class="text-xs text-slate-400 py-4 text-center">ไม่มีรายการหยิบส่งล่วงหน้า / ข้ามสัปดาห์ในรอบนี้</div>';
+      return;
+    }
+
+    const skuMap = {};
+    aheadItems.forEach((it) => {
+      const k = it.sku || 'ไม่ระบุ SKU';
+      if (!skuMap[k]) skuMap[k] = { boxes: 0, qty: 0 };
+      skuMap[k].boxes++;
+      skuMap[k].qty += (parseInt(it.qty, 10) || 1);
+    });
+
+    const top = Object.entries(skuMap).sort((a, b) => b[1].boxes - a[1].boxes).slice(0, 8);
+    container.innerHTML = top.map(([sku, stats], idx) => `
+      <div class="flex items-center justify-between gap-2 p-2 rounded-lg bg-sky-50/60 border border-sky-200">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-5 h-5 rounded-full bg-sky-200 text-sky-900 font-bold text-[10px] flex items-center justify-center shrink-0">${idx + 1}</span>
+          <span class="text-xs font-semibold text-slate-800 truncate" title="${escapeHtml(sku)}">${escapeHtml(sku)}</span>
+        </div>
+        <div class="text-right shrink-0">
+          <span class="text-xs font-bold text-sky-800 font-mono">${stats.boxes} กล่อง</span>
+          <span class="text-[10px] text-sky-700 ml-1">(${stats.qty} ชิ้น)</span>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function renderWeeklyBacklogSkus(consolidatedWeekOrders) {
+    const container = $('weekly-backlog-skus');
+    if (!container) return;
+
+    const pending = (consolidatedWeekOrders || []).filter((o) => !o.isDispatched && !o.isCancelled && !(o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
+    if (pending.length === 0) {
+      container.innerHTML = `
+        <div class="text-xs text-emerald-600 py-4 text-center flex items-center justify-center gap-1.5 font-bold">
+          <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-500"></i>
+          ยอดเยี่ยม! ไม่มีออเดอร์ค้างส่งในสัปดาห์นี้
+        </div>
+      `;
+      return;
+    }
+
+    const skuMap = {};
+    pending.forEach((o) => {
+      const k = o.sku || 'ไม่ระบุ SKU';
+      if (!skuMap[k]) skuMap[k] = { boxes: 0, qty: 0 };
+      skuMap[k].boxes++;
+      skuMap[k].qty += (parseInt(o.qty, 10) || 1);
+    });
+
+    const top = Object.entries(skuMap).sort((a, b) => b[1].boxes - a[1].boxes).slice(0, 8);
+    container.innerHTML = top.map(([sku, stats], idx) => `
+      <div class="flex items-center justify-between gap-2 p-2 rounded-lg bg-rose-50/50 border border-rose-200">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-5 h-5 rounded-full bg-rose-200 text-rose-900 font-bold text-[10px] flex items-center justify-center shrink-0">${idx + 1}</span>
+          <span class="text-xs font-semibold text-slate-800 truncate" title="${escapeHtml(sku)}">${escapeHtml(sku)}</span>
+        </div>
+        <div class="text-right shrink-0">
+          <span class="text-xs font-bold text-rose-800 font-mono">${stats.boxes} กล่อง</span>
+          <span class="text-[10px] text-rose-700 ml-1">(${stats.qty} ชิ้น)</span>
+        </div>
+      </div>
+    `).join('');
   }
 
   // =========================================================================
@@ -2605,9 +3165,11 @@
     const tbody = $('orders-table-body');
     if (!tbody) return;
 
-    const isMonth = state.viewMode === 'month';
+    const isMonth = state.viewMode === 'month' || state.viewMode === 'week';
     const targetDate = state.activeDate;
-    let list = isMonth ? [...state.monthlyOrders] : state.orders.filter((o) => o.shipDate === targetDate);
+    let list = state.viewMode === 'month'
+      ? [...state.monthlyOrders]
+      : (state.viewMode === 'week' ? [...state.weeklyOrders] : state.orders.filter((o) => o.shipDate === targetDate));
 
     // Apply Filter
     if (state.currentFilter === 'missing') {
@@ -2653,9 +3215,11 @@
     }
 
     if (list.length === 0) {
-      const msg = isMonth
+      const msg = state.viewMode === 'month'
         ? `ไม่พบรายการคำสั่งซื้อของเดือน ${formatThaiMonth(state.activeMonth)}`
-        : `ไม่พบรายการคำสั่งซื้อของวันที่ ${state.activeDate}`;
+        : (state.viewMode === 'week'
+          ? `ไม่พบรายการคำสั่งซื้อของสัปดาห์ ${formatThaiWeekRange(state.activeWeekStart)}`
+          : `ไม่พบรายการคำสั่งซื้อของวันที่ ${state.activeDate}`);
       tbody.innerHTML = `
         <tr>
           <td colspan="${isMonth ? 11 : 9}" class="py-12 text-center text-slate-400">
@@ -2895,7 +3459,7 @@
     const carriers = new Set();
     const sourceList = state.viewMode === 'month'
       ? (state.monthlyOrders || [])
-      : state.orders.filter((o) => o.shipDate === state.activeDate);
+      : (state.viewMode === 'week' ? (state.weeklyOrders || []) : state.orders.filter((o) => o.shipDate === state.activeDate));
     sourceList.forEach((o) => {
       if (o.carrier) carriers.add(o.carrier.trim());
     });
@@ -3731,10 +4295,72 @@
     btn.addEventListener('click', () => {
       if (state.viewMode === 'month') {
         exportMonthlyToExcel();
+      } else if (state.viewMode === 'week') {
+        exportWeeklyToExcel();
       } else {
         exportToExcel();
       }
     });
+  }
+
+  function exportWeeklyToExcel() {
+    const sum = state.weeklySummary;
+    if (!sum) {
+      alert('กำลังโหลดข้อมูลรายสัปดาห์ กรุณารอสักครู่แล้วกดใหม่อีกครั้งครับ');
+      return;
+    }
+
+    const wb = XLSX.utils.book_new();
+
+    // Sheet 1: สรุปรายสัปดาห์
+    const summaryData = [
+      ['ระบบตรวจเช็คพัสดุส่งออก QueenCosy - รายงานตรวจสอบประจำสัปดาห์ (Weekly Audit)', '', '', ''],
+      ['ช่วงสัปดาห์', `${sum.weekStart} ถึง ${sum.weekEnd}`, formatThaiWeekRange(sum.weekStart), 'ส่งออกเมื่อ: ' + new Date().toLocaleString('th-TH')],
+      ['', '', '', ''],
+      ['สรุปตัวชี้วัดประจำสัปดาห์', 'จำนวน', 'หน่วย', 'หมายเหตุ'],
+      ['ยิงสแกนขึ้นรถจริงทั้งสัปดาห์ (Actual Shipped)', sum.totalActualBoxes, 'กล่อง', 'ยอดส่งออกจริงทั้งหมดจากหน้าลาน'],
+      ['ออเดอร์ตามแผนโฟลเดอร์ทั้งสัปดาห์ (Planned)', sum.totalPlannedActive, 'กล่อง', `รวมสินค้า ${sum.totalPlannedQty} ชิ้น`],
+      ['ส่งครบแล้วตามแผน (Matched)', sum.totalMatchedPlanned, 'กล่อง', `ส่งในสัปดาห์ ${sum.matchedInWeekCount} / ข้ามสัปดาห์ ${sum.matchedCrossWeekCount} (${sum.completionRate}%)`],
+      ['ค้างส่งจริงประจำสัปดาห์ (True Backlog)', sum.backlogCount, 'กล่อง', 'ออเดอร์ตามแผนที่ยังไม่ถูกยิงขึ้นรถ'],
+      ['ส่งล่วงหน้า / ข้ามสัปดาห์ (Ahead & Cross-Week)', sum.totalAheadAndCross, 'กล่อง', `คลัง Pre-order ${sum.actualFromMasterPool} / ข้ามสัปดาห์ ${sum.actualFromCrossWeek} / ยังไม่พบไฟล์ ${sum.actualUnlisted}`],
+      ['', '', '', ''],
+      ['ตารางเปรียบเทียบยอดรายวันในสัปดาห์ (7 วัน)', '', '', ''],
+      ['วันที่', 'แผนโฟลเดอร์ (กล่อง)', 'ยิงขึ้นรถจริง (กล่อง)', 'ตรงแผนสัปดาห์นี้', 'คลังพรี/ข้ามสัปดาห์', 'ยังไม่พบไฟล์', 'ค้างส่งของวันนั้น']
+    ];
+    sum.dailyRows.forEach((r) => {
+      summaryData.push([r.date, r.plannedCount, r.actualScanned, r.dayDirectPlan, r.dayAheadOrCross, r.dayUnlisted, r.dayBacklog]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryData), 'สรุปรายสัปดาห์');
+
+    // Sheet 2: ค้างส่งจริงประจำสัปดาห์
+    const backlogRows = [['ลำดับ', 'วันที่แผนส่ง', 'Order ID', 'Tracking ID', 'SKU สินค้า', 'จำนวนชิ้น', 'ขนส่ง']];
+    (state.weeklyOrders || [])
+      .filter((o) => !o.isDispatched && !o.isCancelled)
+      .forEach((o, i) => backlogRows.push([i + 1, o.orderDate || o.shipDate, o.orderId, o.trackingId, o.sku, o.qty || 1, o.carrier]));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(backlogRows), 'ค้างส่งจริงประจำสัปดาห์');
+
+    // Sheet 3: ออเดอร์ตามแผนทั้งสัปดาห์
+    const planRows = [['วันที่แผนส่ง', 'Order ID', 'Tracking ID', 'SKU สินค้า', 'จำนวนชิ้น', 'ขนส่ง', 'สถานะ', 'วันที่สแกนขึ้นรถจริง', 'เวลาสแกน']];
+    (state.weeklyOrders || []).forEach((o) => {
+      const st = o.isCancelled ? 'ลูกค้ายกเลิก' : (o.isDispatched ? 'สแกนขึ้นรถแล้ว' : 'ค้างส่ง / ตกหล่น');
+      planRows.push([o.orderDate || o.shipDate, o.orderId, o.trackingId, o.sku, o.qty || 1, o.carrier, st, o.actualScanDate || '', o.actualScanTime || '']);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(planRows), 'แผนออเดอร์ทั้งสัปดาห์');
+
+    // Sheet 4: ยิงขึ้นรถจริงทั้งหมดในสัปดาห์ (แยกประเภทชัด)
+    const scanRows = [['วันที่สแกน', 'เวลาสแกน', 'Tracking ID', 'ประเภทการจับคู่', 'วันที่ออเดอร์', 'Order ID', 'SKU สินค้า', 'จำนวนชิ้น', 'ขนส่ง', 'ผู้สแกน']];
+    const catLabel = {
+      WEEK_PLAN: 'ตรงแผนสัปดาห์นี้',
+      CROSS_WEEK: 'ออเดอร์ข้ามสัปดาห์',
+      MASTER_POOL: 'คลัง Pre-order (ส่งล่วงหน้า)',
+      UNLISTED: 'ยังไม่พบไฟล์ออเดอร์'
+    };
+    (state.weeklyScans || []).forEach((s) => {
+      scanRows.push([s.scanDate, s.scanTime, s.trackingId, catLabel[s.category] || s.category, s.resolvedOrderDate, s.resolvedOrderId, s.resolvedSku, s.resolvedQty, s.resolvedCarrier, s.scanner]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(scanRows), 'ยิงขึ้นรถจริงทั้งสัปดาห์');
+
+    XLSX.writeFile(wb, `QueenCosy_รายงานตรวจพัสดุรายสัปดาห์_${sum.weekStart}_ถึง_${sum.weekEnd}.xlsx`);
   }
 
   function exportToExcel() {

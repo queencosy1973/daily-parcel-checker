@@ -176,15 +176,17 @@
   }
 
   /**
-   * Build fast O(1) lookup indexes from orders (7 days), scans (7 days), cancelled blacklist, and Admin split pairings.
+   * Build fast O(1) lookup indexes from orders (14 days), scans (14 days), cancelled blacklist, Admin split pairings, and Master Pre-order Pool.
    */
-  function buildIndexes(orders7Days, scans7Days, blacklist, todayDate, pairings = []) {
+  function buildIndexes(orders7Days, scans7Days, blacklist, todayDate, pairings = [], masterPool = []) {
     const validOrderMap = new Map();       // cleanTracking -> order (prefer today's order)
     const validOrderByIdMap = new Map();   // cleanOrderId -> order
+    const masterPoolMap = new Map();       // cleanTracking -> Master Pre-order / Backlog Pool item
+    const masterPoolByIdMap = new Map();   // cleanOrderId -> Master Pool item
     const cancelledOrderMap = new Map();   // cleanTracking -> cancelled order
     const blacklistMap = new Map();        // cleanTracking -> blacklist item
     const blacklistByOrderId = new Map();  // cleanOrderId -> blacklist item
-    const activeScansMap = new Map();      // cleanTracking -> earliest active scan across 7 days
+    const activeScansMap = new Map();      // cleanTracking -> earliest active scan across rolling window
     const subBoxCountByParent = new Map(); // parentTracking -> Set of scanned child cleanTrackings
     const knownSet = new Set();
 
@@ -240,7 +242,23 @@
       }
     });
 
-    // 3. Index Active Scans across 7 days (ignore pulled-back / blocked)
+    // 2b. Index Master Pre-order & Backlog Pool (hidden Excel filter rows / ahead shipments)
+    (masterPool || []).forEach((p) => {
+      if (!p) return;
+      const trk = normalizeTracking(p.cleanTracking || p.trackingId);
+      const ord = normalizeTracking(p.orderId);
+      if (trk) knownSet.add(trk);
+      if (ord) knownSet.add(ord);
+      if (isOrderCancelled(p)) {
+        if (trk && !cancelledOrderMap.has(trk)) cancelledOrderMap.set(trk, p);
+        if (ord && !blacklistByOrderId.has(ord)) blacklistByOrderId.set(ord, p);
+      } else {
+        if (trk && !masterPoolMap.has(trk)) masterPoolMap.set(trk, p);
+        if (ord && !masterPoolByIdMap.has(ord)) masterPoolByIdMap.set(ord, p);
+      }
+    });
+
+    // 3. Index Active Scans across rolling window (ignore pulled-back / blocked)
     (scans7Days || []).forEach((s) => {
       if (!s || s.isPulledBack || s.isBlocked) return;
       const trk = normalizeTracking(s.cleanTracking || s.trackingId);
@@ -258,6 +276,8 @@
     return {
       validOrderMap,
       validOrderByIdMap,
+      masterPoolMap,
+      masterPoolByIdMap,
       cancelledOrderMap,
       blacklistMap,
       blacklistByOrderId,
@@ -416,6 +436,38 @@
       };
     }
 
+    // 5b. 🟢 GREEN: MASTER PRE-ORDER / BACKLOG POOL MATCH (Ahead-of-schedule stock dispatch from hidden Excel rows)
+    const poolMap = indexes.masterPoolMap || new Map();
+    const poolByIdMap = indexes.masterPoolByIdMap || new Map();
+    let poolMatch = poolMap.get(clean) || poolByIdMap.get(clean) || null;
+    let poolSubBox = null;
+    if (!poolMatch) {
+      const flPool = resolveFlashSubBox(raw, poolMap, indexes.blacklistMap, indexes.cancelledOrderMap);
+      if (flPool.isSubBox && flPool.parentTracking && poolMap.has(flPool.parentTracking)) {
+        poolMatch = poolMap.get(flPool.parentTracking);
+        poolSubBox = flPool;
+      }
+    }
+    if (poolMatch) {
+      const poolTypeLabel = poolMatch.orderType === 'Pre-order' ? 'พรีออเดอร์ส่งล่วงหน้า' : 'ออเดอร์คลังกลาง (ส่งข้ามวัน/สัปดาห์)';
+      const finalSubLabel = poolSubBox
+        ? `กล่อง ${poolSubBox.boxIndex} • ${poolTypeLabel}`
+        : poolTypeLabel;
+      return {
+        status: 'PASS',
+        raw,
+        clean,
+        order: poolMatch,
+        isFromMasterPool: true,
+        isSubBox: Boolean(poolSubBox),
+        parentTracking: poolSubBox ? poolSubBox.parentTracking : '',
+        boxIndex: poolSubBox ? poolSubBox.boxIndex : 0,
+        subBoxLabel: finalSubLabel,
+        carrier: poolMatch.carrier || FastScanImport.detectCarrier(raw, ''),
+        platform: poolMatch.platform || FastScanImport.detectPlatform('', [], poolMatch.orderId, poolMatch.carrier)
+      };
+    }
+
     // 6. 🟠 ORANGE: NOT FOUND IN ORDER LIST (Flag unpaired BEST 330... split label for anti-fraud awareness)
     const isUnpairedBestSplit = Boolean(
       typeof SplitPairingService !== 'undefined' && SplitPairingService.parseBestSplitBarcode(raw)
@@ -447,7 +499,9 @@
       subBoxLabel: evaluation.subBoxLabel || '',
       scanner: opts.scannerName || 'จุดโหลด Fast Scan',
       source: opts.sourceLabel || 'Fast Scan (กล้อง)',
-      matchResult: isOffSystem ? 'ส่งนอกระบบ (Fast Scan)' : 'พบในรายการส่ง',
+      matchResult: isOffSystem
+        ? 'ส่งนอกระบบ (Fast Scan)'
+        : (evaluation.isFromMasterPool ? 'พบในคลัง Pre-order (ส่งล่วงหน้า)' : 'พบในรายการส่ง'),
       isDuplicateScan: false,
       isOffSystem: isOffSystem,
       hasEvidencePhoto: Boolean(opts.hasEvidencePhoto),
@@ -492,6 +546,7 @@
       hideMobileKeyboard: true,
       orders7Days: [],
       scans7Days: [],
+      masterPool: [],
       blacklist: [],
       pairings: [],
       adminPin: '1973',
@@ -601,6 +656,9 @@
           if (Array.isArray(cached.blacklist) && cached.blacklist.length > state.blacklist.length) {
             state.blacklist = cached.blacklist;
           }
+          if (Array.isArray(cached.masterPool) && cached.masterPool.length > state.masterPool.length) {
+            state.masterPool = cached.masterPool;
+          }
           rebuildAndRender();
         }
       }).catch(() => {});
@@ -619,13 +677,14 @@
       SyncService.idbSet('fastscan_7d_cache', {
         orders7Days: state.orders7Days,
         scans7Days: state.scans7Days,
+        masterPool: state.masterPool,
         blacklist: state.blacklist,
         savedAt: new Date().toISOString()
       });
     }
 
     function rebuildIndexes() {
-      state.indexes = buildIndexes(state.orders7Days, state.scans7Days, state.blacklist, state.today, state.pairings);
+      state.indexes = buildIndexes(state.orders7Days, state.scans7Days, state.blacklist, state.today, state.pairings, state.masterPool);
     }
 
     function rebuildAndRender() {
@@ -666,11 +725,19 @@
       renderSyncBadge();
 
       try {
-        const [recentDays, cloudBlacklist, cloudPairings] = await Promise.all([
-          SyncService.fetchRecentCloudData(7, state.today),
+        const [recentDays, cloudBlacklist, cloudPairings, cloudMasterPool] = await Promise.all([
+          SyncService.fetchRecentCloudData(14, state.today),
           SyncService.fetchCancelBlacklist(),
-          typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings() : Promise.resolve({ pairings: [], adminPin: '1973' })
+          typeof SyncService.fetchSplitPairings === 'function' ? SyncService.fetchSplitPairings() : Promise.resolve({ pairings: [], adminPin: '1973' }),
+          typeof SyncService.fetchMasterPool === 'function' ? SyncService.fetchMasterPool() : Promise.resolve([])
         ]);
+
+        // Sync Master Pre-order Pool (for ahead-of-schedule stock & cross-week scans)
+        if (Array.isArray(cloudMasterPool) && cloudMasterPool.length > 0) {
+          state.masterPool = typeof SyncService.mergeMasterPoolArrays === 'function'
+            ? SyncService.mergeMasterPoolArrays(cloudMasterPool, state.masterPool)
+            : cloudMasterPool;
+        }
 
         // Sync Admin Split Pairings
         if (cloudPairings && Array.isArray(cloudPairings.pairings)) {
@@ -723,7 +790,7 @@
 
         if (showToastMsg) {
           const todayValid = getTodayStats();
-          showMiniToast(`☁️ ซิงค์สำเร็จ: ต้องส่ง ${todayValid.validCount} | สแกนแล้ว ${todayValid.scannedCount} | Blacklist ${state.blacklist.length}`);
+          showMiniToast(`☁️ ซิงค์สำเร็จ: ต้องส่ง ${todayValid.validCount} | สแกนแล้ว ${todayValid.scannedCount} | คลังพรี ${state.masterPool.length} | Blacklist ${state.blacklist.length}`);
         }
       } catch (err) {
         console.warn('hydrateFromCloud error:', err);

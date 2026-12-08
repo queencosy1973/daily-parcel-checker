@@ -367,6 +367,159 @@ const SyncService = (function () {
     }
   }
 
+  async function fetchDateRangeCloudData(startDate, endDate) {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey || !startDate || !endDate) return [];
+    try {
+      const startId = 'QC_PARCEL_DATA_' + startDate;
+      const endId = 'QC_PARCEL_DATA_' + endDate;
+      const url = `${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=gte.${encodeURIComponent(startId)}&batch_id=lte.${encodeURIComponent(endId)}&order=batch_id.asc`;
+      const res = await fetch(url, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+      return rows.map((r) => {
+        try {
+          const parsed = parseItemsJson(r.items_json);
+          const batchDate = parsed.date || r.batch_id.replace('QC_PARCEL_DATA_', '');
+          const rawOrders = Array.isArray(parsed.orders) ? parsed.orders : [];
+          const cleanOrders = deduplicateOrderArray(rawOrders);
+          const rawScans = Array.isArray(parsed.scans) ? parsed.scans : [];
+          const cleanScans = rawScans.filter((s) => !s.scanDate || s.scanDate === batchDate);
+          return {
+            batchId: r.batch_id,
+            date: batchDate,
+            orders: cleanOrders,
+            scans: cleanScans,
+            updatedAt: parsed.updatedAt || r.updated_at,
+            updatedBy: parsed.updatedBy || r.imported_by
+          };
+        } catch (e) {
+          return null;
+        }
+      }).filter(Boolean);
+    } catch (e) {
+      console.warn('fetchDateRangeCloudData error:', e);
+      return [];
+    }
+  }
+
+  async function fetchMasterPool() {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return [];
+    try {
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?batch_id=eq.QC_PARCEL_MASTER_POOL`, {
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`
+        }
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+      const parsed = parseItemsJson(rows[0].items_json);
+      return Array.isArray(parsed.pool) ? parsed.pool : [];
+    } catch (e) {
+      console.warn('fetchMasterPool error:', e);
+      return [];
+    }
+  }
+
+  function mergeMasterPoolArrays(baseList, incomingList) {
+    const map = new Map();
+    const cutoffMs = Date.now() - 35 * 24 * 3600 * 1000; // Rolling 35 days
+    const ingest = (item) => {
+      if (!item) return;
+      const cleanTrk = String(item.cleanTracking || item.trackingId || '').replace(/[^A-Z0-9_-]/gi, '').toUpperCase();
+      const orderId = String(item.orderId || '').trim();
+      if (!cleanTrk && !orderId) return;
+      const key = cleanTrk ? `TRK:${cleanTrk}` : `ORD:${orderId}`;
+      const ts = item.updatedAt ? Date.parse(item.updatedAt) : Date.now();
+      if (!isNaN(ts) && ts < cutoffMs) return;
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, {
+          trackingId: item.trackingId || cleanTrk,
+          cleanTracking: cleanTrk,
+          orderId: orderId,
+          sku: item.sku || '',
+          qty: parseInt(item.qty, 10) || 1,
+          carrier: item.carrier || '',
+          platform: item.platform || '',
+          orderType: item.orderType || 'Pre-order',
+          orderStatus: item.orderStatus || '',
+          isCancelled: Boolean(item.isCancelled),
+          sourceDate: item.sourceDate || item.shipDate || '',
+          updatedAt: item.updatedAt || new Date().toISOString()
+        });
+      } else {
+        map.set(key, {
+          ...prev,
+          trackingId: item.trackingId || prev.trackingId,
+          cleanTracking: cleanTrk || prev.cleanTracking,
+          orderId: orderId || prev.orderId,
+          sku: item.sku || prev.sku,
+          qty: parseInt(item.qty, 10) || prev.qty || 1,
+          carrier: item.carrier || prev.carrier,
+          platform: item.platform || prev.platform,
+          orderType: item.orderType || prev.orderType,
+          orderStatus: item.orderStatus || prev.orderStatus,
+          isCancelled: Boolean(prev.isCancelled || item.isCancelled),
+          sourceDate: item.sourceDate || item.shipDate || prev.sourceDate,
+          updatedAt: item.updatedAt || new Date().toISOString()
+        });
+      }
+    };
+    (baseList || []).forEach(ingest);
+    (incomingList || []).forEach(ingest);
+    const merged = Array.from(map.values());
+    merged.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return merged.slice(0, 6000);
+  }
+
+  async function pushMasterPool(incomingPool, updatedBy = 'Folder Auto-Sync') {
+    const cfg = getConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) return { ok: false, pool: incomingPool || [] };
+    try {
+      const existingCloud = await fetchMasterPool();
+      const merged = mergeMasterPoolArrays(existingCloud, incomingPool || []);
+      const payload = {
+        batch_id: 'QC_PARCEL_MASTER_POOL',
+        batch_name: 'Master Pre-order & Backlog Lookup Pool (Rolling 35d)',
+        source: 'DAILY_PARCEL_MASTER_POOL',
+        status: 'COMPLETED',
+        total_skus: merged.length,
+        total_units: merged.length,
+        total_material_cost: 0,
+        imported_by: updatedBy,
+        items_json: JSON.stringify({
+          pool: merged,
+          updatedAt: new Date().toISOString(),
+          updatedBy: updatedBy
+        })
+      };
+      const res = await fetch(`${cfg.supabaseUrl}/rest/v1/production_batches?on_conflict=batch_id`, {
+        method: 'POST',
+        headers: {
+          'apikey': cfg.supabaseKey,
+          'Authorization': `Bearer ${cfg.supabaseKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify(payload)
+      });
+      return { ok: res.ok || res.status === 201, pool: merged };
+    } catch (e) {
+      console.warn('pushMasterPool error:', e);
+      return { ok: false, pool: incomingPool || [] };
+    }
+  }
+
   async function fetchCancelBlacklist() {
     const cfg = getConfig();
     if (!cfg.supabaseUrl || !cfg.supabaseKey) return [];
@@ -1018,7 +1171,11 @@ const SyncService = (function () {
     requestPeerState,
     fetchCloudData,
     fetchRecentCloudData,
+    fetchDateRangeCloudData,
     fetchMonthlyCloudData,
+    fetchMasterPool,
+    pushMasterPool,
+    mergeMasterPoolArrays,
     fetchCancelBlacklist,
     pushCancelBlacklist,
     getLocalPairings,
