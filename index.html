@@ -242,16 +242,16 @@
             <span>คัดกรองประเภทออเดอร์รายวัน:</span>
           </div>
           <div class="flex items-center gap-1.5 flex-wrap" id="daily-order-type-pills">
-            <button type="button" data-order-type="all" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-white shadow-2xs transition cursor-pointer flex items-center gap-1.5">
-              <span>📦 ทั้งหมดวันนี้</span>
+            <button type="button" data-order-type="all" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-white shadow-2xs transition cursor-pointer flex items-center gap-1.5" title="รวมออเดอร์ที่ครบกำหนดส่ง (Deadline) ภายในวันนี้ทั้งหมด">
+              <span>📦 Deadline ต้องส่งวันนี้ทั้งหมด</span>
               <span id="daily-type-count-all" class="px-1.5 py-0.2 rounded-md bg-white/20 font-mono text-[11px]">0</span>
             </button>
-            <button type="button" data-order-type="ready" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100 transition cursor-pointer flex items-center gap-1.5" title="เช็กเฉพาะสินค้าพร้อมส่งที่ต้องออกภายในวัน (CS2/CS3/BS2/BS3/หมอน/ผ้าคลุม/สตูล/อะไหล่)">
-              <span>⚡ เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)</span>
+            <button type="button" data-order-type="ready" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100 transition cursor-pointer flex items-center gap-1.5" title="แยกดูเฉพาะรุ่นพร้อมส่ง (CS2/CS3/BS2/BS3/หมอน/ผ้าคลุม/สตูล/อะไหล่)">
+              <span>⚡ งานพร้อมส่ง (CS/BS/อื่นๆ)</span>
               <span id="daily-type-count-ready" class="px-1.5 py-0.2 rounded-md bg-emerald-200/80 text-emerald-950 font-mono text-[11px]">0</span>
             </button>
-            <button type="button" data-order-type="preorder" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 transition cursor-pointer flex items-center gap-1.5" title="เช็กเฉพาะรายการพรีออเดอร์ในไฟล์วันนี้">
-              <span>🕒 เฉพาะพรีออเดอร์</span>
+            <button type="button" data-order-type="preorder" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 transition cursor-pointer flex items-center gap-1.5" title="แยกดูเฉพาะงานพรีออเดอร์ที่ครบกำหนดส่ง (Deadline) วันนี้">
+              <span>🕒 พรีฯ ครบกำหนดส่งวันนี้</span>
               <span id="daily-type-count-preorder" class="px-1.5 py-0.2 rounded-md bg-amber-200/80 text-amber-950 font-mono text-[11px]">0</span>
             </button>
           </div>
@@ -778,9 +778,9 @@
             <option value="all">ขนส่งทั้งหมด</option>
           </select>
           <select id="filter-order-type" class="py-2 px-3 text-xs rounded-xl border border-emerald-200 bg-emerald-50/60 focus:outline-none text-emerald-900 font-bold">
-            <option value="all">📦 ทุกประเภท (พร้อมส่ง + พรี)</option>
-            <option value="ready">⚡ เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)</option>
-            <option value="preorder">🕒 เฉพาะพรีออเดอร์</option>
+            <option value="all">📦 Deadline ต้องส่งวันนี้ทั้งหมด</option>
+            <option value="ready">⚡ งานพร้อมส่ง (CS/BS/อื่นๆ)</option>
+            <option value="preorder">🕒 พรีฯ ครบกำหนดส่งวันนี้</option>
           </select>
         </div>
 
@@ -1224,10 +1224,10 @@
   </div>
 
   <!-- Core Scripts -->
-  <script src="split-pairing-service.js?v=4.5"></script>
-  <script src="audio-feedback.js?v=4.5"></script>
-  <script src="camera-scanner.js?v=4.5"></script>
-  <script src="sync-service.js?v=4.5"></script>
-  <script src="app.js?v=4.5"></script>
+  <script src="split-pairing-service.js?v=4.6"></script>
+  <script src="audio-feedback.js?v=4.6"></script>
+  <script src="camera-scanner.js?v=4.6"></script>
+  <script src="sync-service.js?v=4.6"></script>
+  <script src="app.js?v=4.6"></script>
 </body>
 </html>

@@ -555,9 +555,9 @@
   }
 
   function getOrderTypeFilterLabel() {
-    if (state.orderTypeFilter === 'ready') return 'เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)';
-    if (state.orderTypeFilter === 'preorder') return 'เฉพาะพรีออเดอร์';
-    return 'ทั้งหมดวันนี้';
+    if (state.orderTypeFilter === 'ready') return 'งานพร้อมส่ง (CS/BS/อื่นๆ)';
+    if (state.orderTypeFilter === 'preorder') return 'พรีฯ ครบกำหนดส่งวันนี้';
+    return 'Deadline ต้องส่งวันนี้ทั้งหมด';
   }
 
   function setOrderTypeFilter(type) {
@@ -3386,7 +3386,7 @@
           <td class="py-3 px-3.5 text-xs text-slate-700 max-w-[230px]" title="${escapeHtml(order.sku || '')}">
             <div class="truncate">${escapeHtml(order.sku || '-')}</div>
             <div class="mt-0.5">${isPreOrderOrder(order)
-              ? '<span class="inline-block px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">🕒 พรีออเดอร์</span>'
+              ? '<span class="inline-block px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">🕒 พรีฯ ครบกำหนดส่งวันนี้</span>'
               : '<span class="inline-block px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">⚡ พร้อมส่ง</span>'
             }</div>
           </td>
