@@ -3,7 +3,7 @@
  * Caches core app shell assets so the loading-bay PWA opens instantly even with weak parking-lot Wi-Fi/4G.
  * Compatible with both Vercel cleanUrls (/fast-scan) and static servers (/fast-scan.html).
  */
-const CACHE_NAME = 'qc-fast-scan-v4.4';
+const CACHE_NAME = 'qc-fast-scan-v4.5';
 const SHELL_ASSETS = [
   './fast-scan',
   './split-pairing-service.js',

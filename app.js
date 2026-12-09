@@ -2256,7 +2256,7 @@
     const ordersAlert = $('orders-untracked-alert');
 
     const targetDate = state.activeDate;
-    const allToday = state.orders.filter((o) => o.shipDate === targetDate);
+    const allToday = state.orders.filter((o) => o.shipDate === targetDate && matchesOrderTypeFilter(o));
     const problemOrders = allToday.filter((o) => !o.cleanTracking || o.isCancelled || (o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
 
     if (problemOrders.length === 0) {
