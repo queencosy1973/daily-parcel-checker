@@ -29,6 +29,7 @@
     monthlyScans: [],  // all monthly scans
     scannerName: 'เจ้าหน้าที่คลัง',
     currentFilter: 'all', // 'all', 'missing', 'scanned', 'extra', 'issues'
+    orderTypeFilter: 'all', // 'all' | 'ready' (ไม่พรีออเดอร์) | 'preorder'
     searchQuery: '',
     carrierFilter: 'all',
     mobileScannerActive: false,
@@ -526,14 +527,90 @@
     lucide.createIcons();
   }
 
+  function isPreOrderOrder(o) {
+    if (!o) return false;
+    const ot = String(o.orderType || '').trim().toLowerCase();
+    const notes = String(o.notes || '').trim().toLowerCase();
+    if (ot.includes('pre') || ot.includes('พรี') || notes.includes('pre-order') || notes.includes('พรีออเดอร์')) {
+      return true;
+    }
+    if (ot === 'normal' || ot.includes('ปกติ') || ot.includes('ทั่วไป') || ot.includes('พร้อมส่ง')) {
+      return false;
+    }
+    // Fallback heuristic for older synced dates without orderType column
+    const sku = String(o.sku || '').toLowerCase();
+    if (/(cs2|cs3|bs2|bs3|\bcu\b|หมอน|ผ้าคลุม|ปลอก|สตูล|อะไหล่|ขาโซฟา)/.test(sku)) {
+      return false;
+    }
+    if (/(rcs|rss|rch|rcn|rcw|ln3|lu3|mnh|mnn|โซฟาเบด|ตัวแอล)/.test(sku)) {
+      return true;
+    }
+    return false;
+  }
+
+  function matchesOrderTypeFilter(o) {
+    if (state.orderTypeFilter === 'ready') return !isPreOrderOrder(o);
+    if (state.orderTypeFilter === 'preorder') return isPreOrderOrder(o);
+    return true;
+  }
+
+  function getOrderTypeFilterLabel() {
+    if (state.orderTypeFilter === 'ready') return 'เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)';
+    if (state.orderTypeFilter === 'preorder') return 'เฉพาะพรีออเดอร์';
+    return 'ทั้งหมดวันนี้';
+  }
+
+  function setOrderTypeFilter(type) {
+    state.orderTypeFilter = (type === 'ready' || type === 'preorder') ? type : 'all';
+    const sel = $('filter-order-type');
+    if (sel) sel.value = state.orderTypeFilter;
+
+    document.querySelectorAll('.order-type-pill').forEach((btn) => {
+      const t = btn.dataset.orderType;
+      if (t === state.orderTypeFilter) {
+        if (t === 'ready') {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-300 transition cursor-pointer flex items-center gap-1.5';
+        } else if (t === 'preorder') {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500 text-white shadow-sm ring-2 ring-amber-300 transition cursor-pointer flex items-center gap-1.5';
+        } else {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-white shadow-sm transition cursor-pointer flex items-center gap-1.5';
+        }
+      } else {
+        if (t === 'ready') {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100 transition cursor-pointer flex items-center gap-1.5';
+        } else if (t === 'preorder') {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 transition cursor-pointer flex items-center gap-1.5';
+        } else {
+          btn.className = 'order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 transition cursor-pointer flex items-center gap-1.5';
+        }
+      }
+    });
+
+    if (state.viewMode === 'day') {
+      renderKPIs();
+      renderOrdersTable();
+    } else {
+      renderOrdersTable();
+    }
+  }
+
   // =========================================================================
   // CORE CALCULATION ENGINE (GOOGLE SHEET FORMULAS IMPLEMENTATION)
   // =========================================================================
   function calculateKPIs() {
     const targetDate = state.activeDate;
 
-    // Filter Outgoing Orders for Target Date
-    const allTodayOrders = state.orders.filter((o) => o.shipDate === targetDate);
+    // Filter Outgoing Orders for Target Date (+ Active Order Type Filter)
+    const rawDayOrders = state.orders.filter((o) => o.shipDate === targetDate);
+    const activeNonCancelledRaw = rawDayOrders.filter((o) => !o.isCancelled && !(o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
+    const countUniqueBoxes = (arr) => new Set(arr.map((o) => o.cleanTracking).filter(Boolean)).size;
+    const typeCounts = {
+      all: countUniqueBoxes(activeNonCancelledRaw),
+      ready: countUniqueBoxes(activeNonCancelledRaw.filter((o) => !isPreOrderOrder(o))),
+      preorder: countUniqueBoxes(activeNonCancelledRaw.filter((o) => isPreOrderOrder(o)))
+    };
+
+    const allTodayOrders = rawDayOrders.filter((o) => matchesOrderTypeFilter(o));
     const cancelledOrders = allTodayOrders.filter((o) => o.isCancelled || (o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))));
     
     // Active orders to be shipped (excluding cancelled orders)
@@ -694,6 +771,7 @@
       untrackedOrdersCount: untrackedOrders.length,
       cancelledOrdersCount: cancelledOrders.length,
       pulledBackScansCount,
+      typeCounts,
       completionRate
     };
   }
@@ -1994,10 +2072,15 @@
       }
     }
 
-    // Daily Report Header Date Badge
+    // Daily Report Header Date Badge & Order Type Filter Counts
     const thaiDateText = formatThaiDateBadge(state.activeDate);
     if ($('daily-report-date-badge')) $('daily-report-date-badge').innerText = `${thaiDateText} (${state.activeDate})`;
-    if ($('daily-carrier-date-label')) $('daily-carrier-date-label').innerText = thaiDateText;
+    if ($('daily-carrier-date-label')) $('daily-carrier-date-label').innerText = `${thaiDateText} • ${getOrderTypeFilterLabel()}`;
+    if (kpis.typeCounts) {
+      if ($('daily-type-count-all')) $('daily-type-count-all').innerText = `${kpis.typeCounts.all} กล่อง`;
+      if ($('daily-type-count-ready')) $('daily-type-count-ready').innerText = `${kpis.typeCounts.ready} กล่อง`;
+      if ($('daily-type-count-preorder')) $('daily-type-count-preorder').innerText = `${kpis.typeCounts.preorder} กล่อง`;
+    }
 
     // 7. Duplicate Scans (สแกนซ้ำในวันเดียวกัน ครั้งเกิน)
     if ($('kpi-duplicate-scans')) $('kpi-duplicate-scans').innerText = kpis.duplicateScansCount.toLocaleString();
@@ -2020,7 +2103,8 @@
       progressText.innerText = `${kpis.completionRate}%`;
     }
     if (progressDetail) {
-      progressDetail.innerText = `ส่งมอบแล้ว ${kpis.scannedOrdersCount} จาก ${kpis.uniqueOrdersCount} กล่อง`;
+      const modeTag = state.orderTypeFilter === 'all' ? '' : `[${getOrderTypeFilterLabel()}] `;
+      progressDetail.innerText = `${modeTag}ส่งมอบแล้ว ${kpis.scannedOrdersCount} จาก ${kpis.uniqueOrdersCount} กล่อง`;
     }
 
     // Update Quick Filter Badges
@@ -2061,6 +2145,10 @@
     $('btn-daily-jump-missing')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
     $('btn-daily-missing-see-all')?.addEventListener('click', () => jumpToDailyOrdersFilter('missing'));
     $('btn-daily-export-quick')?.addEventListener('click', () => exportToExcel());
+    document.querySelectorAll('.order-type-pill').forEach((btn) => {
+      btn.addEventListener('click', () => setOrderTypeFilter(btn.dataset.orderType));
+    });
+    $('filter-order-type')?.addEventListener('change', (e) => setOrderTypeFilter(e.target.value));
   }
 
   function renderDailyCarrierBreakdown() {
@@ -2070,6 +2158,7 @@
     const targetDate = state.activeDate;
     const activeOrders = state.orders.filter((o) =>
       o.shipDate === targetDate &&
+      matchesOrderTypeFilter(o) &&
       !o.isCancelled &&
       !(o.orderStatus && (o.orderStatus.includes('ยกเลิก') || o.orderStatus.toLowerCase().includes('cancel'))) &&
       Boolean(o.cleanTracking)
@@ -2132,7 +2221,7 @@
 
     const targetDate = state.activeDate;
     const missingOrders = state.orders.filter((o) =>
-      o.shipDate === targetDate && getOrderStatus(o) === 'ยังไม่สแกน / ตกหล่น'
+      o.shipDate === targetDate && matchesOrderTypeFilter(o) && getOrderStatus(o) === 'ยังไม่สแกน / ตกหล่น'
     );
 
     if (countEl) countEl.innerText = missingOrders.length.toLocaleString();
@@ -3197,6 +3286,11 @@
       }
     }
 
+    // Apply Order Type Filter (Ready-to-ship vs Pre-order)
+    if (state.orderTypeFilter && state.orderTypeFilter !== 'all') {
+      list = list.filter((o) => matchesOrderTypeFilter(o));
+    }
+
     // Apply Carrier Filter
     if (state.carrierFilter !== 'all') {
       list = list.filter((o) => o.carrier === state.carrierFilter);
@@ -3289,7 +3383,13 @@
           <td class="py-3 px-3.5 text-xs font-bold text-slate-900 font-mono tracking-wide">
             ${escapeHtml(order.trackingId || '-')}
           </td>
-          <td class="py-3 px-3.5 text-xs text-slate-700 max-w-[200px] truncate" title="${escapeHtml(order.sku || '')}">${escapeHtml(order.sku || '-')}</td>
+          <td class="py-3 px-3.5 text-xs text-slate-700 max-w-[230px]" title="${escapeHtml(order.sku || '')}">
+            <div class="truncate">${escapeHtml(order.sku || '-')}</div>
+            <div class="mt-0.5">${isPreOrderOrder(order)
+              ? '<span class="inline-block px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">🕒 พรีออเดอร์</span>'
+              : '<span class="inline-block px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">⚡ พร้อมส่ง</span>'
+            }</div>
+          </td>
           <td class="py-3 px-3.5 text-xs text-center font-bold text-slate-800">${escapeHtml(String(order.qty || 1))}</td>
           <td class="py-3 px-3.5 text-xs">
             <span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">${escapeHtml(order.carrier || 'ทั่วไป')}</span>
@@ -4368,13 +4468,13 @@
     const kpis = calculateKPIs();
     const wb = XLSX.utils.book_new();
 
-    const dailyOrders = state.orders.filter((o) => o.shipDate === targetDate);
+    const dailyOrders = state.orders.filter((o) => o.shipDate === targetDate && matchesOrderTypeFilter(o));
     const dailyScans = state.scans.filter((s) => s.scanDate === targetDate);
 
     // 1. Sheet 1: สรุปรายวัน
     const summaryData = [
       ['ตรวจเช็คพัสดุส่งออกรายวัน (QueenCosy Daily Report)', '', '', ''],
-      ['', '', '', ''],
+      ['ประเภทที่คัดกรอง', getOrderTypeFilterLabel(), '', ''],
       ['วันที่ตรวจสอบ', targetDate, formatThaiDateBadge(targetDate), 'ส่งออกเมื่อ: ' + new Date().toLocaleString('th-TH')],
       ['', '', '', ''],
       ['รายการตรวจ', 'จำนวน', 'หน่วย', 'หมายเหตุ'],

@@ -235,6 +235,28 @@
           </div>
         </div>
 
+        <!-- Daily Order-Type SLA Filter Bar (Ready-to-Ship vs Pre-order) -->
+        <div class="bg-white rounded-2xl p-3 sm:p-3.5 border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2 text-xs font-bold text-slate-700">
+            <i data-lucide="filter" class="w-4 h-4 text-emerald-600 shrink-0"></i>
+            <span>คัดกรองประเภทออเดอร์รายวัน:</span>
+          </div>
+          <div class="flex items-center gap-1.5 flex-wrap" id="daily-order-type-pills">
+            <button type="button" data-order-type="all" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-white shadow-2xs transition cursor-pointer flex items-center gap-1.5">
+              <span>📦 ทั้งหมดวันนี้</span>
+              <span id="daily-type-count-all" class="px-1.5 py-0.2 rounded-md bg-white/20 font-mono text-[11px]">0</span>
+            </button>
+            <button type="button" data-order-type="ready" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100 transition cursor-pointer flex items-center gap-1.5" title="เช็กเฉพาะสินค้าพร้อมส่งที่ต้องออกภายในวัน (CS2/CS3/BS2/BS3/หมอน/ผ้าคลุม/สตูล/อะไหล่)">
+              <span>⚡ เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)</span>
+              <span id="daily-type-count-ready" class="px-1.5 py-0.2 rounded-md bg-emerald-200/80 text-emerald-950 font-mono text-[11px]">0</span>
+            </button>
+            <button type="button" data-order-type="preorder" class="order-type-pill px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 transition cursor-pointer flex items-center gap-1.5" title="เช็กเฉพาะรายการพรีออเดอร์ในไฟล์วันนี้">
+              <span>🕒 เฉพาะพรีออเดอร์</span>
+              <span id="daily-type-count-preorder" class="px-1.5 py-0.2 rounded-md bg-amber-200/80 text-amber-950 font-mono text-[11px]">0</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Cancelled & Untracked Orders Alert Banner -->
         <div id="dashboard-untracked-alert" class="hidden"></div>
 
@@ -755,6 +777,11 @@
           <select id="filter-carrier" class="py-2 px-3 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:outline-none text-slate-700 font-medium">
             <option value="all">ขนส่งทั้งหมด</option>
           </select>
+          <select id="filter-order-type" class="py-2 px-3 text-xs rounded-xl border border-emerald-200 bg-emerald-50/60 focus:outline-none text-emerald-900 font-bold">
+            <option value="all">📦 ทุกประเภท (พร้อมส่ง + พรี)</option>
+            <option value="ready">⚡ เฉพาะพร้อมส่ง (ไม่พรีออเดอร์)</option>
+            <option value="preorder">🕒 เฉพาะพรีออเดอร์</option>
+          </select>
         </div>
 
         <!-- Filter Pills -->
@@ -1197,10 +1224,10 @@
   </div>
 
   <!-- Core Scripts -->
-  <script src="split-pairing-service.js?v=4.3"></script>
-  <script src="audio-feedback.js?v=4.3"></script>
-  <script src="camera-scanner.js?v=4.3"></script>
-  <script src="sync-service.js?v=4.3"></script>
-  <script src="app.js?v=4.3"></script>
+  <script src="split-pairing-service.js?v=4.4"></script>
+  <script src="audio-feedback.js?v=4.4"></script>
+  <script src="camera-scanner.js?v=4.4"></script>
+  <script src="sync-service.js?v=4.4"></script>
+  <script src="app.js?v=4.4"></script>
 </body>
 </html>
